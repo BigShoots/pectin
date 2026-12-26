@@ -246,6 +246,14 @@ The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes th
 - **Requests don't wait for each other.** Reads and writes return at once, as in Apple's driver, so one program can keep several requests at the drive. It holds up to 32 commands, at most 8 of them from one request, so a large copy leaves room for others.
 - **A drive that hangs is reset.** If a command takes 25 seconds, the driver stops the drive and sends all unfinished commands once more. macOS waits as long for an external NVMe drive on a Mac, then removes it. Pectin keeps it, because macOS may be running from it. The driver has to stop the drive before macOS reuses the memory: a Mac's IOMMU blocks late transfers, but nothing on the Pi does. If the reset fails, the drive goes offline. So far only a simulated drive has hung, not a real one.
 
+### Sleep
+
+macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with `SYSTEM_SUSPEND`. Trusted Firmware-A has no suspend for the Pi 5, so the [EL2 code](../kernel/shim/el2.c) handles both. It parks the cores, masks every interrupt except the wake sources and idles the last core. Memory, clocks and devices keep their power, so this saves less than sleep on a Mac.
+
+- **Waking.** The power button is the only wake source. The keyboard, mouse, network and scheduled wakes do not wake the Pi yet. A driver registers a wake source with the hypervisor call `0x77770009`. Without one, a sleep ends at once.
+- **Automatic sleep.** macOS can now also sleep by itself when idle, as set in System Settings > Energy. A Pi that is used over the network has to be kept awake there.
+- **Watchdog.** Nothing resets the watchdog of the `pi5_hw_wdt` boot argument during sleep, so it restarts the Pi. It is off by default.
+
 ### Add-on drivers
 
 Pectin’s drivers take the place of Xsan in the kernel ([build.py](../kernel/interfaces/build.py)), so a Pi can’t open Xsan volumes.

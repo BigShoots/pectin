@@ -21,7 +21,8 @@
  * IOHIDEvent::keyboardEvent(mach_absolute_time(), 0x0C, 0x30, down, 0) for press and release.
  * loginwindow then applies the stock policy (0.35 s debounce, 1.5 s shutdown-dialog hold,
  * PowerButtonSleepsSystem). This driver publishes the same kind of service and reports the real
- * button edges only: no synthesized presses, holds or releases.
+ * button edges only. The one exception is a press that ended a sleep and was over before macOS ran
+ * again, see WakePress.
  *
  * Everything in this header is pure (no kernel calls) so the host tests exercise the exact code
  * the kext runs.
@@ -172,6 +173,20 @@ struct Debouncer {
         reported_pressed = candidate_pressed;
         if (edge_us) *edge_us = candidate_since_us;
         return reported_pressed ? Edge::Press : Edge::Release;
+    }
+};
+
+/* A press that ends a sleep can be shorter than the wake itself. The debouncer then only sees the
+ * released line, and macOS would not learn that somebody woke it. Report such a press afterwards. */
+struct WakePress {
+    bool waiting = false;
+
+    /* After each debouncer step. True when a press and its release have to be reported now. */
+    bool missed(bool woken, bool pressed, Edge edge) noexcept {
+        waiting |= woken;
+        if (!waiting || (pressed && edge != Edge::Press)) return false;
+        waiting = false;
+        return edge != Edge::Press;
     }
 };
 

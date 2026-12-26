@@ -190,6 +190,33 @@ void test_loginwindow_windows() {
     }
 }
 
+/* Presses that ended a sleep, sampled as poll_tick does from the first tick after the wake. */
+std::vector<Edge> wake_with(uint64_t held_ms) {
+    Debouncer d;
+    d.reset(ms(kDefaultDebounceMs));
+    uint64_t t = 0, at = 0;
+    for (; !d.armed; t += ms(kDefaultPollMs)) d.step(false, t, &at);
+    WakePress wake;
+    std::vector<Edge> out;
+    const uint64_t begin = t;
+    for (; t < begin + ms(1000); t += ms(kDefaultPollMs)) {
+        const bool pressed = t < begin + ms(held_ms);
+        const Edge e = d.step(pressed, t, &at);
+        if (e != Edge::None) out.push_back(e);
+        if (wake.missed(t == begin, pressed, e)) out.insert(out.end(), {Edge::Press, Edge::Release});
+    }
+    return out;
+}
+
+void test_wake_press() {
+    /* Over before the first sample, over before the debounce ends, and still held: one press each. */
+    const std::vector<Edge> once{Edge::Press, Edge::Release};
+    for (uint64_t held = 0; held <= 600; held += 5) assert(wake_with(held) == once);
+    /* Without a wake, a line that stays released reports nothing. */
+    WakePress wake;
+    assert(!wake.missed(false, false, Edge::None) && !wake.missed(false, true, Edge::None));
+}
+
 }  // namespace
 
 int main() {
@@ -205,6 +232,7 @@ int main() {
     test_double_press();
     test_poll_and_debounce_ranges();
     test_loginwindow_windows();
-    printf("pwrbtn host tests: 12/12 passed\n");
+    test_wake_press();
+    printf("pwrbtn host tests: 13/13 passed\n");
     return 0;
 }

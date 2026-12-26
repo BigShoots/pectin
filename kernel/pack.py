@@ -335,6 +335,8 @@ def main():
     # The Pi has no Apple SEP. The normal OS still requires an iBoot container.
     dt.nodes.get("/device-tree/defaults", {}).pop("has-xart", None)
     dt.nodes.get("/device-tree/defaults", {}).pop("force-sep-nonce", None)
+    # Apple's virtual machines cannot sleep. The EL2 shim suspends the Pi.
+    dt.nodes.get("/device-tree/defaults", {}).pop("sleep-disabled", None)
     dt.nodes.get("/device-tree/filesystems-props", {}).pop("isc_size", None)
     nv_spec = NVRAMBootSpec(format="chrp-v2", bank_size=0x4000, bank_count=1, common_end=0x2000)
     bank = empty_bank(nv_spec)
