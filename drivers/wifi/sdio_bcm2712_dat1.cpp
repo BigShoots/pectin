@@ -69,6 +69,21 @@ void Dat1Interrupt::handle(OSObject *, void *context, IOService *, int) noexcept
     kpi_IOSimpleLockUnlock(irq.lock_);
 }
 
+void Dat1Interrupt::pause() noexcept {
+    if (!lock_) return;
+    const bool interrupts = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(lock_);
+    host_.enable_dat1(false);
+    armed_ = false;
+    kpi_IOSimpleLockUnlock(lock_);
+    kpi_ml_set_interrupts_enabled(interrupts);
+}
+
+bool Dat1Interrupt::resume() noexcept {
+    // A card restart clears its interrupt enables.
+    return host_.write(0, kCccrIen, original_ien_ | kMasterAndFunctions) && rearm_after_drain();
+}
+
 bool Dat1Interrupt::rearm_after_drain() noexcept {
     uint8_t card_pending = 0;
     if (!host_.read(0, kCccrIntPending, card_pending)) return false;

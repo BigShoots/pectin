@@ -41,6 +41,7 @@ struct Firmware {
     unsigned visible_from_scan = 0; // Number of the first scan that finds the network. 0 is never.
     std::vector<unsigned> scans;    // Channels in each scan.
     std::vector<uint8_t> name{kSsid, kSsid + sizeof(kSsid)};
+    bool halt_report = false;
     unsigned joins = 0;
     unsigned data_frames = 0;
 
@@ -163,8 +164,14 @@ Dat1Interrupt::~Dat1Interrupt() = default;
 namespace pectin::wifi {
 bool Backplane::read32(uint32_t address, uint32_t &value) noexcept {
     test_clock_us += 20;
-    constexpr uint32_t status = 0x20, frame_ready = 1u << 6;
-    value = address == status && firmware->ready() ? frame_ready : 0;
+    constexpr uint32_t status = 0x20, mailbox = 0x4c, frame_ready = 1u << 6, mailbox_ready = 1u << 7;
+    auto &radio = *firmware;
+    value = 0;
+    if (address == status) value = (radio.ready() ? frame_ready : 0) | (radio.halt_report ? mailbox_ready : 0);
+    if (address == mailbox && radio.halt_report) {
+        value = 0x10;
+        radio.halt_report = false;
+    }
     return firmware->alive();
 }
 
@@ -280,6 +287,22 @@ void test_hidden_network() {
     CHECK(!joins({}, other) && !joins({}, nullptr) && !joins({'P', 'i', '4'}, chosen));
 }
 
+void test_halt_seen_by_command() {
+    Firmware radio;
+    firmware = &radio;
+    sdio::Bcm2712Host host;
+    Backplane bus(host);
+    ControlLink link(bus);
+    host.begin_firmware_probe();
+    (void)link.ready(0);
+    host.begin_firmware_probe();
+    CHECK(link.service());
+    radio.halt_report = true;
+    int16_t noise = 0;
+    CHECK(!link.read_noise(noise) && !radio.halt_report);
+    CHECK(!link.service());
+}
+
 struct Traffic {
     ControlLink *link;
     unsigned queued;
@@ -336,5 +359,6 @@ int main() {
     test_missing_network_keeps_transport();
     test_hidden_network();
     test_data_during_scan();
+    test_halt_seen_by_command();
     std::puts("native Wi-Fi link tests passed");
 }

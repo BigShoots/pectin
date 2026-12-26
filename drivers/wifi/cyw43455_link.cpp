@@ -17,6 +17,8 @@ uint64_t probe_usec() noexcept { return now_usec(); }
 
 [[gnu::cold, clang::minsize]] bool ControlLink::poll(uint32_t &signals, uint32_t &mailbox) noexcept {
     mailbox = 0;
+    // The firmware reports a halt once. Any command can read the report, but only service() ends the link.
+    if (halted_) return false;
     if (!bus_.read32(core_ + kIntStatus, signals)) return false;
     const uint32_t ack = signals & (kHostInterrupts & ~(1u << 4)); // Flow-control state is read-only.
     if (ack && !bus_.write32(core_ + kIntStatus, ack)) return false;
@@ -25,6 +27,7 @@ uint64_t probe_usec() noexcept { return now_usec(); }
     if ((signals & kMailboxIndication) &&
         (!bus_.read32(core_ + kToHostData, mailbox) || !bus_.write32(core_ + kToBackplaneMailbox, 2))) return false;
     if (!(mailbox & 0x10u)) return true;
+    halted_ = true;
     klog("[pectin:wifi] firmware halted (mailbox=%08x)\n", mailbox);
     return false;
 }

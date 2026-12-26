@@ -136,6 +136,7 @@ private:
     uint8_t credit_ = 4;
     uint16_t request_ = 0;
     bool drain_ = false;
+    bool halted_ = false;
     bool scan_pending_ = false;
     uint32_t scan_status_ = 0;
     unsigned scan_reports_ = 0;

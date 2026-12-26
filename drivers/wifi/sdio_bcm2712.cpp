@@ -55,11 +55,7 @@ uint32_t replace_bits(const MmioRegion &region, uint32_t offset, uint32_t mask,
 
 Bcm2712Host::~Bcm2712Host() {
     if (host_configured_) {
-        host_.wr32(kSignalEnable, 0);
-        host_.wr32(kStatusEnable, 0);
-        host_.wr32(kClock, 0);
-        host_.wr16(0x28, 0);
-        if (!reset(1u)) klog("[pectin:wifi] SDHCI reset failed during cleanup\n");
+        stop_controller();
         host_.wr32(kCfgCtrl, original_card_detect_);
         host_.wr32(kCfgPinSelect, original_pin_select_);
         host_.wr32(kCfgCqCapability, original_cq_capability_);
@@ -84,6 +80,23 @@ Bcm2712Host::~Bcm2712Host() {
             if (pull.mask) replace_bits(pins_, pull.offset, pull.mask, original_pull_[i]);
         }
     }
+}
+
+void Bcm2712Host::stop_controller() noexcept {
+    host_.wr32(kSignalEnable, 0);
+    host_.wr32(kStatusEnable, 0);
+    host_.wr32(kClock, 0);
+    host_.wr16(0x28, 0);
+    if (!reset(1u)) klog("[pectin:wifi] SDHCI reset failed during cleanup\n");
+}
+
+bool Bcm2712Host::restart() noexcept {
+    stop_controller();
+    replace_bits(gpio_, 0x04, kWlOn, 0);
+    kpi_IOSleep(50);
+    replace_bits(gpio_, 0x04, kWlOn, kWlOn);
+    deadline_us_ = now_usec() + kProbeTimeoutUs;
+    return bring_up();
 }
 
 void Bcm2712Host::begin_firmware_probe() noexcept {
@@ -317,6 +330,10 @@ bool Bcm2712Host::initialize(bool is_d0) noexcept {
     original_wl_data_ = replace_bits(gpio_, 0x04, kWlOn, kWlOn);
     original_wl_dir_ = replace_bits(gpio_, 0x08, kWlOn, 0);
     pins_configured_ = true;
+    return bring_up();
+}
+
+bool Bcm2712Host::bring_up() noexcept {
     kpi_IOSleep(150);
     klog("[pectin:wifi] SDIO2 %s WL_ON asserted (150 ms)\n", is_d0_ ? "D0" : "C0");
 
@@ -390,7 +407,7 @@ bool Bcm2712Host::initialize(bool is_d0) noexcept {
     wlan_device_id_ = (info[2].has_identity ? info[2] : info[0]).device;
     if (!block_size(1, 64) || !block_size(2, 512) || !enable_function(1)) return false;
     if ((cap & ((1u << 19) | (1u << 28))) == ((1u << 19) | (1u << 28)) &&
-        dma_buf_.alloc(kDmaBufBytes, 4096u) && dma_desc_.alloc(4096u, 4096u)) {
+        (dma_ready_ || (dma_buf_.alloc(kDmaBufBytes, 4096u) && dma_desc_.alloc(4096u, 4096u)))) {
         dma_ready_ = true;
         klog("[pectin:wifi] F1 ready; F2 block size configured (64-bit ADMA2 DMA enabled)\n");
     } else {

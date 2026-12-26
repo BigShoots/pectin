@@ -29,11 +29,16 @@ struct PendingEapolReply {
     unsigned attempts;
 };
 
+using IdentifyChip = bool (*)(sdio::Bcm2712Host &, Backplane &, WlanCores &, bool) noexcept;
+
 struct NativeStation {
     sdio::Bcm2712Host host;
     sdio::Dat1Interrupt irq{host};
     Backplane bus{host};
     ControlLink radio{bus};
+    MmioRegion firmware;
+    FirmwareDescriptor descriptor{};
+    IdentifyChip identify{};
     Wpa2Supplicant wpa2;
     PendingEapolReply pending_eapol{};
     uint8_t last_join_request[kWclAssociateBytes]{};
@@ -765,6 +770,96 @@ void service_link_quality(NativeStation &station, int16_t rssi, uint64_t now) no
     station.reported_rx = station.rx_ok;
 }
 
+bool start_firmware(NativeStation &station) noexcept {
+    auto &endpoint = station.endpoint;
+    WlanCores cores{};
+    if (!station.identify(station.host, station.bus, cores, true)) return false;
+    station.host.begin_firmware_probe();
+    if (!start_radio(station.host, station.bus, cores, station.firmware, station.descriptor, station.radio,
+                     endpoint.address) ||
+        !station.radio.prepare_station(receive_frame, nullptr, on_roam_started, &station)) return false;
+    station.radio.send_during_scans([](void *context) noexcept {
+        return service_tx_ring(*static_cast<NativeStation *>(context));
+    });
+    FirmwareScanChannels channels;
+    mem_zero(&channels, sizeof(channels));
+    read_firmware_channels(station.radio, channels);
+    kpi_IOLockLock(endpoint.lock);
+    mem_copy(endpoint.radio_address, endpoint.address, sizeof(endpoint.radio_address));
+    mem_copy(&endpoint.channels, &channels, sizeof(channels));
+    kpi_IOLockUnlock(endpoint.lock);
+    return true;
+}
+
+// The firmware halted or the bus stopped answering. Tells macOS that the connection is gone, starts the
+// firmware again with the settings macOS chose, and reports the driver as available, so that macOS can rejoin.
+bool restart_firmware(NativeStation &station, bool irq_ok, ControlLink::Station &prev_state) noexcept {
+    auto &endpoint = station.endpoint;
+    klog("[pectin:wifi] native firmware transport stopped, restarting\n");
+    stop_mac80211_requests(endpoint);
+    kpi_IOLockLock(endpoint.lock);
+    const bool joining = prev_state == ControlLink::Station::Joining ||
+                         (endpoint.associated && !endpoint.connect_complete_sent);
+    const bool was_up = endpoint.connect_complete_sent;
+    uint8_t bssid[6], address[6];
+    mem_copy(bssid, endpoint.active_bss.bssid, sizeof(bssid));
+    mem_copy(address, endpoint.radio_address, sizeof(address));
+    char country[3];
+    mem_copy(country, endpoint.channels.country, sizeof(country));
+    endpoint.join_pending = false;
+    endpoint.leave_pending = false;
+    endpoint.join_abort_pending = false;
+    endpoint.associated = false;
+    endpoint.connected = false;
+    endpoint.connect_complete_sent = false;
+    endpoint.cached_rssi = 0;
+    endpoint.cached_rate_mbps = 0;
+    endpoint.cached_nrate = 0;
+    endpoint.active_beacon_len = 0;
+    endpoint.active_rsn_len = 0;
+    mem_zero(&endpoint.active_bss, sizeof(endpoint.active_bss));
+    erase_secret(endpoint.key_ring, sizeof(endpoint.key_ring));
+    endpoint.key_head = endpoint.key_tail = 0;
+    kpi_IOLockUnlock(endpoint.lock);
+    station.wpa2.reset();
+    erase_secret(&station.pending_eapol, sizeof(station.pending_eapol));
+    erase_secret(station.last_join_request, sizeof(station.last_join_request));
+    station.have_last_join = false;
+    station.join_retry_pending = false;
+    station.join_retries = 0;
+    station.roam_pending = false;
+    prev_state = ControlLink::Station::Idle;
+    if (was_up) post_deauth(endpoint, 1, bssid, true);
+    else if (joining) post_assoc_failure(endpoint, 1, 1, bssid);
+    (void)publish_mac80211_availability(false);
+
+    station.irq.pause();
+    station.radio.~ControlLink();
+    station.bus.~Backplane();
+    new (&station.bus) Backplane(station.host);
+    new (&station.radio) ControlLink(station.bus);
+    if (!station.host.restart() || !start_firmware(station) || (irq_ok && !station.irq.resume())) return false;
+
+    kpi_IOLockLock(endpoint.lock);
+    if (!endpoint.mac_pending && !same_bytes(address, endpoint.radio_address, sizeof(address))) {
+        mem_copy(endpoint.pending_address, address, sizeof(address));
+        endpoint.mac_pending = true;
+    }
+    if (!endpoint.country_pending && !same_bytes(reinterpret_cast<const uint8_t *>(country),
+                                                reinterpret_cast<const uint8_t *>(endpoint.channels.country), 2)) {
+        mem_copy(endpoint.pending_country, country, sizeof(country));
+        endpoint.country_pending = true;
+    }
+    // The firmware starts with the radio on.
+    endpoint.power_target = endpoint.radio_up;
+    endpoint.power_pending = !endpoint.radio_up;
+    endpoint.accepting = true;
+    kpi_IOLockUnlock(endpoint.lock);
+    (void)publish_mac80211_availability(true);
+    klog("[pectin:wifi] native firmware restarted\n");
+    return true;
+}
+
 void wake_native_station(void *context) noexcept {
     if (context) static_cast<sdio::Dat1Interrupt *>(context)->wake();
 }
@@ -799,9 +894,11 @@ void worker(void *context) noexcept {
         const uint64_t rx_before = station->rx_ok;
         const uint64_t tx_before = station->tx_ok;
         if (!station->radio.service()) {
-            stop_mac80211_requests(station->endpoint);
-            (void)publish_mac80211_availability(false);
-            klog("[pectin:wifi] native firmware transport stopped\n");
+            if (restart_firmware(*station, irq_ok, prev_state)) continue;
+            kpi_IOLockLock(station->endpoint.lock);
+            station->endpoint.radio_up = false;
+            kpi_IOLockUnlock(station->endpoint.lock);
+            klog("[pectin:wifi] native firmware restart failed, Wi-Fi stays off\n");
             break;
         }
         flush_pending_eapol(*station);
@@ -935,7 +1032,6 @@ void service_mac80211_scan(StationEndpoint &station, sdio::Dat1Interrupt *dat1) 
 void stop_mac80211_requests(StationEndpoint &station) noexcept {
     kpi_IOLockLock(station.lock);
     station.accepting = false;
-    station.radio_up = false;
     const bool queued = station.scan_pending;
     station.scan_pending = false;
     kpi_IOLockUnlock(station.lock);
@@ -947,31 +1043,21 @@ void stop_mac80211_requests(StationEndpoint &station) noexcept {
 
 bool start_native_station(bool is_d0, const MmioRegion &firmware,
                           const FirmwareDescriptor &descriptor,
-                          bool (*identify)(sdio::Bcm2712Host &, Backplane &, WlanCores &, bool) noexcept) noexcept {
+                          IdentifyChip identify) noexcept {
     void *memory = kpi_IOMallocData(sizeof(NativeStation));
     if (!memory) return false;
     auto *station = new (memory) NativeStation;
     mem_zero(&station->endpoint, sizeof(station->endpoint));
     station->endpoint.radio = &station->radio;
     station->endpoint.lock = kpi_IOLockAlloc();
-    WlanCores cores{};
-    if (station->endpoint.lock && station->host.initialize(is_d0) &&
-        identify(station->host, station->bus, cores, true)) {
-        station->host.begin_firmware_probe();
-        if (start_radio(station->host, station->bus, cores, firmware, descriptor, station->radio,
-                        station->endpoint.address) &&
-            station->radio.prepare_station(receive_frame, nullptr, on_roam_started, station)) {
-            station->radio.send_during_scans([](void *context) noexcept {
-                return service_tx_ring(*static_cast<NativeStation *>(context));
-            });
-            mem_copy(station->endpoint.radio_address, station->endpoint.address,
-                     sizeof(station->endpoint.radio_address));
-            read_firmware_channels(station->radio, station->endpoint.channels);
-            int16_t noise = 0;
-            if (station->radio.read_noise(noise)) station->endpoint.cached_noise = noise;
-            station->endpoint.radio_up = true;
-            if (kpi_IOCreateThread(worker, station)) return true;
-        }
+    station->firmware = firmware;
+    station->descriptor = descriptor;
+    station->identify = identify;
+    if (station->endpoint.lock && station->host.initialize(is_d0) && start_firmware(*station)) {
+        int16_t noise = 0;
+        if (station->radio.read_noise(noise)) station->endpoint.cached_noise = noise;
+        station->endpoint.radio_up = true;
+        if (kpi_IOCreateThread(worker, station)) return true;
     }
     dispose(station);
     return false;

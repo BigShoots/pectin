@@ -14,6 +14,9 @@ public:
 
     bool start() noexcept;
     bool rearm_after_drain() noexcept;
+    // The interrupt stays registered while the card restarts.
+    void pause() noexcept;
+    bool resume() noexcept;
     void note_progress() noexcept { consecutive_busy_ = 0; }
     bool wait(uint64_t deadline_abs) noexcept;
     void wake() noexcept;
