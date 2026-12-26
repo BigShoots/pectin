@@ -22,6 +22,7 @@ using namespace pectin::wifi;
 
 constexpr uint64_t kTransportLimitUs = 7000000; // Bcm2712Host::begin_firmware_probe
 constexpr unsigned kAllChannels = 36;
+constexpr unsigned kInterruptSlots = 128; // XNU's kIOSharedInterruptControllerDefaultVectors
 constexpr uint8_t kSsid[]{'P', 'i', '5'};
 constexpr uint8_t kBssid[]{2, 0x7a, 0xa4, 0x93, 0xcd, 0xe0};
 constexpr uint8_t kRsn[]{48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0};
@@ -142,6 +143,7 @@ struct Firmware {
 };
 
 Firmware *firmware = nullptr;
+unsigned registrations = 0;
 
 } // namespace
 
@@ -149,14 +151,23 @@ namespace pectin::sdio {
 Bcm2712Host::~Bcm2712Host() = default;
 void Bcm2712Host::begin_firmware_probe() noexcept { firmware->deadline = test_clock_us + kTransportLimitUs; }
 bool Dat1Interrupt::start() noexcept {
-    ++count_;
+    if (registrations == kInterruptSlots) return false;
+    ++registrations;
+    registered_ = true;
+    return rearm_after_drain();
+}
+bool Dat1Interrupt::rearm_after_drain() noexcept {
+    armed_ = registered_;
     return true;
 }
-bool Dat1Interrupt::rearm_after_drain() noexcept { return true; }
 bool Dat1Interrupt::wait(uint64_t deadline) noexcept {
+    CHECK(armed_);
     const uint64_t next = firmware->frames.empty() ? deadline : std::min(deadline, firmware->frames.front().at);
     test_clock_us = std::max(test_clock_us, next);
-    return next < deadline;
+    if (next >= deadline) return false;
+    armed_ = false;
+    ++count_;
+    return true;
 }
 Dat1Interrupt::~Dat1Interrupt() = default;
 } // namespace pectin::sdio
@@ -353,6 +364,23 @@ void test_data_during_scan() {
     CHECK(traffic.last_sent_us - start < scan_us / 10 && test_clock_us - start >= scan_us);
 }
 
+void test_scans_share_one_interrupt() {
+    Firmware radio;
+    radio.channel_us = 1000;
+    firmware = &radio;
+    sdio::Bcm2712Host host;
+    sdio::Dat1Interrupt irq(host);
+    Backplane bus(host);
+    ControlLink link(bus);
+    host.begin_firmware_probe();
+    (void)link.ready(0);
+    registrations = 0;
+    CHECK(irq.start());
+    constexpr unsigned scans = 2 * kInterruptSlots;
+    for (unsigned i = 0; i < scans; ++i) CHECK(link.passive_scan(&irq));
+    CHECK(radio.scans.size() == scans && registrations == 1);
+}
+
 } // namespace
 
 int main() {
@@ -360,6 +388,7 @@ int main() {
     test_missing_network_keeps_transport();
     test_hidden_network();
     test_data_during_scan();
+    test_scans_share_one_interrupt();
     test_halt_seen_by_command();
     std::puts("native Wi-Fi link tests passed");
 }
