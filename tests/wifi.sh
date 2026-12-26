@@ -15,6 +15,8 @@ run native_wcl drivers/wifi/wifi_native_{wcl_scan,wcl_join,scan_events}.cpp
 "$out/native_wcl"
 run native_skywalk drivers/wifi/wifi_native_skywalk.cpp
 "$out/native_skywalk"
+run link drivers/wifi/cyw43455_link.cpp -iquote tests/wifi/host
+"$out/link"
 run sdio
 trees=()
 for dtb in "$firmware"/bcm2712*.dtb; do

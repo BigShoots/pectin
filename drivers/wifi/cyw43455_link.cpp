@@ -230,6 +230,8 @@ void ControlLink::receive_event(ByteView body) noexcept {
 bool ControlLink::scan(sdio::Dat1Interrupt *dat1, ScanReport report, void *context,
                        ScanCompletion *completion, const EscanTarget *target) noexcept {
     constexpr uint32_t up = 2, unsupported = static_cast<uint32_t>(-23);
+    // One scan can take most of the transport's time limit, and a worker pass can run several.
+    bus_.renew_deadline();
     uint8_t value[4]{};
     uint8_t events[16]{}; // Legacy event_msgs supports ESCAN_RESULT (69).
     if (completion) *completion = {};
@@ -515,8 +517,8 @@ bool ControlLink::join_native(ByteView ssid, ByteView rsn, const uint8_t *wanted
         for (unsigned attempt = 0; attempt < 2 && !scan_state.found; ++attempt)
             (void)scan(nullptr, select_personal_bss, &scan_state, nullptr, &targeted);
     }
-    for (unsigned attempt = 0; attempt < 2 && !scan_state.found; ++attempt)
-        (void)passive_scan(nullptr, select_personal_bss, &scan_state);
+    // A full scan takes seconds. macOS can ask again if this one misses the network too.
+    if (!scan_state.found) (void)passive_scan(nullptr, select_personal_bss, &scan_state);
     if (!scan_state.found || !station_join_chanspec(bss)) {
         last_join_fail_step_ = scan_state.found ? 4 : 3;
         klog("[pectin:wifi] no matching BSS for %s (requested=%012llx)\n",
