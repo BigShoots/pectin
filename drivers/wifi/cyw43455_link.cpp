@@ -242,10 +242,8 @@ bool ControlLink::scan(sdio::Dat1Interrupt *dat1, ScanReport report, void *conte
     if (!iovar(kSetIovar, "event_msgs", events, sizeof(events)) ||
         !iovar(kSetIovar, "mpc", value, sizeof(value))) return false;
 
-    if (dat1 && !dat1->start()) {
-        klog("[pectin:wifi] SDIO2 DAT1 setup failed\n");
-        return false;
-    }
+    // The owner has started the interrupt. The first wait below needs it armed.
+    if (dat1 && !dat1->rearm_after_drain()) return false;
     scan_reports_ = scan_invalid_ = 0;
     ++scan_id_;
     uint8_t request[kEscanTargetedBytes];

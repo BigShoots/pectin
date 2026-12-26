@@ -342,6 +342,10 @@ constexpr uint32_t kChunk = 4096;
     if (!scan) return true;
     host.begin_firmware_probe(); // Give the optional radio-off-at-exit test its own deadline.
     sdio::Dat1Interrupt dat1(host);
+    if (irq && !dat1.start()) {
+        klog("[pectin:wifi] SDIO2 DAT1 setup failed\n");
+        return false;
+    }
     if (control.passive_scan(irq ? &dat1 : nullptr)) return true;
     klog("[pectin:wifi] passive scan probe failed\n");
     return false;
