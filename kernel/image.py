@@ -6,12 +6,14 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
+# Paths on BOOT. The firmware applies the overlay to the other trees on boards with a D0 chip.
 DEVICE_TREES = (
     "bcm2712-rpi-5-b.dtb",
     "bcm2712d0-rpi-5-b.dtb",
     "bcm2712-rpi-500.dtb",
     "bcm2712-rpi-cm5-cm5io.dtb",
     "bcm2712-rpi-cm5l-cm5io.dtb",
+    "overlays/bcm2712d0.dtbo",
 )
 
 

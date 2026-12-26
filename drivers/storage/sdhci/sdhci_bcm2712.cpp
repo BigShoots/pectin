@@ -831,8 +831,8 @@ enum class CardDetect { Absent, Present, Unknown };
 /* Apply the DT pin configuration of the CD line (sd_card_g + pull-up) the way Linux pinctrl
  * does for sdio1's "default" state. The AON field layout differs between BCM2712 steppings and
  * the kext gets no firmware DT, so the stepping comes from the board revision: every Pi 5
- * revision 1.1 board (incl. the D0-only 1 GB and 16 GB models) is D0, revision 1.0 is C1 (on
- * this board the firmware picked bcm2712-rpi-5-b.dtb over bcm2712d0-rpi-5-b.dtb, i.e. C1).
+ * revision 1.1 board (incl. the D0-only 1 GB and 16 GB models) is D0, revision 1.0 is C1. The
+ * tree's file name does not tell: D0 boards load bcm2712-rpi-5-b.dtb too, plus an overlay.
  * boot-arg pectin_bcm2712_d0=0|1 overrides. Unknown boards are left untouched. Returns true
  * when the pull-up was applied. */
 bool configure_cd_pin() noexcept {

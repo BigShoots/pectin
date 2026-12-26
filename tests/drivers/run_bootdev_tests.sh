@@ -107,6 +107,16 @@ o=$($T devices.dtb 2>&1) || exit 1
 chk "declared I2C device" "$o" "target i2c 68 test,sensor"
 chk "declared SPI device" "$o" "target spi 0 test,display hz=4000000 mode=3"
 nchk "no disabled, duplicate, reserved or generic devices" "$o" "target .* (test,(disabled|invalid|a|b)|spidev)"
+# Boards with a D0 chip load the same trees as C0. The firmware then applies the overlay.
+for name in bcm2712-rpi-5-b bcm2712-rpi-cm5-cm5io bcm2712-rpi-cm5l-cm5io; do
+    o=$($T "${DTB%/*}/$name.dtb" 2>&1)
+    chk "$name: C0 HDMI0 audio request" "$o" "HDMI0 audio DREQ 10$"
+    chk "$name: C0 HDMI1 audio request" "$o" "HDMI1 audio DREQ 17$"
+    fdtoverlay -i "${DTB%/*}/$name.dtb" -o d0.dtb "${DTB%/*}/overlays/bcm2712d0.dtbo" || exit 1
+    o=$($T d0.dtb 2>&1)
+    chk "$name: D0 HDMI0 audio request" "$o" "HDMI0 audio DREQ 12$"
+    chk "$name: D0 HDMI1 audio request" "$o" "HDMI1 audio DREQ 13$"
+done
 # Damaged handover: wrong length, truncated range, corrupted blob (must not read out of bounds).
 o=$(BAD_RANGE_LEN=1 $T usb-rec.dtb 2>&1); chk "bad firmware-fdt length" "$o" "wrong size"
 o=$(RECORDED_SIZE=0x100 $T usb-rec.dtb 2>&1); chk "truncated FDT rejected" "$o" "firmware device tree unavailable: (unsupported FDT header|FDT blocks out of range)"

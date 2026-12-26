@@ -104,6 +104,7 @@ def main():
     # Older builds staged a drive-specific command line here.
     (BOOT / "cmdline.txt").unlink(missing_ok=True)
     shutil.copyfile(ROOT / "build/tf-a/build/rpi5/release/bl31.bin", BOOT / "armstub8-2712.bin")
+    (BOOT / "overlays").mkdir(exist_ok=True)
     for name in DEVICE_TREES:
         shutil.copyfile(FIRMWARE / name, BOOT / name)
 
