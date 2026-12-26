@@ -40,6 +40,7 @@ struct Firmware {
     uint64_t channel_us = 110000;
     unsigned visible_from_scan = 0; // Number of the first scan that finds the network. 0 is never.
     std::vector<unsigned> scans;    // Channels in each scan.
+    std::vector<uint8_t> name{kSsid, kSsid + sizeof(kSsid)};
     unsigned joins = 0;
     unsigned data_frames = 0;
 
@@ -52,7 +53,8 @@ struct Firmware {
         frame[5] = channel;
         frame[9] = credit;
         std::copy(body.begin(), body.end(), frame.begin() + kSdpcmHeader);
-        const auto later = std::find_if(frames.begin(), frames.end(), [&](const Packet &other) { return other.at > at; });
+        const auto later = std::find_if(frames.begin(), frames.end(),
+                                        [&](const Packet &other) { return other.at > at; });
         frames.insert(later, {at, frame});
     }
 
@@ -95,13 +97,13 @@ struct Firmware {
         push(test_clock_us + 5000, kSdpcmDataChannel, answer);
     }
 
-    static std::vector<uint8_t> network() {
+    std::vector<uint8_t> network() const {
         std::vector<uint8_t> bss(128 + sizeof(kRsn));
         store_le32(&bss[0], 109);
         store_le32(&bss[4], static_cast<uint32_t>(bss.size()));
         std::copy(kBssid, kBssid + 6, &bss[8]);
-        bss[18] = sizeof(kSsid);
-        std::copy(kSsid, kSsid + sizeof(kSsid), &bss[19]);
+        bss[18] = static_cast<uint8_t>(name.size());
+        std::copy(name.begin(), name.end(), bss.begin() + 19);
         store_le16(&bss[72], kChannel100);
         store_le16(&bss[78], static_cast<uint16_t>(-50));
         bss[88] = 100;
@@ -245,6 +247,39 @@ void test_missing_network_keeps_transport() {
     }
 }
 
+void test_hidden_network() {
+    using Name = std::vector<uint8_t>;
+    const auto chosen = [](void *, const ScanBss &bss) noexcept {
+        return same_bytes(bss.bssid, kBssid, 6) ? 0u : UINT32_MAX;
+    };
+    const auto other = [](void *, const ScanBss &) noexcept { return UINT32_MAX; };
+    const auto joins = [](const Name &name, ControlLink::CandidateRank rank) {
+        Firmware radio;
+        radio.visible_from_scan = 1;
+        radio.name = name;
+        firmware = &radio;
+        sdio::Bcm2712Host host;
+        Backplane bus(host);
+        ControlLink link(bus);
+        host.begin_firmware_probe();
+        (void)link.ready(0);
+        host.begin_firmware_probe();
+        const uint8_t pmk[32]{};
+        StationBss selected;
+        Name reported;
+        const auto report = [](void *context, const ScanBss &bss) {
+            static_cast<Name *>(context)->assign(bss.ssid.bytes, bss.ssid.bytes + bss.ssid.count);
+        };
+        const bool joined = link.join_native({kSsid, sizeof(kSsid)}, {}, kAnyBssid, selected, false, false,
+                                             pmk, sizeof(pmk), false, rank, nullptr, report, &reported,
+                                             &kChannel100, 1);
+        CHECK(!joined || reported == Name(kSsid, kSsid + sizeof(kSsid)));
+        return joined;
+    };
+    CHECK(joins({}, chosen) && joins({0, 0, 0}, chosen));
+    CHECK(!joins({}, other) && !joins({}, nullptr) && !joins({'P', 'i', '4'}, chosen));
+}
+
 struct Traffic {
     ControlLink *link;
     unsigned queued;
@@ -299,6 +334,7 @@ void test_data_during_scan() {
 int main() {
     test_join_scans();
     test_missing_network_keeps_transport();
+    test_hidden_network();
     test_data_during_scan();
     std::puts("native Wi-Fi link tests passed");
 }

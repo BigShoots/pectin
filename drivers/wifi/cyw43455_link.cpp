@@ -358,14 +358,17 @@ void copy_personal_bss(const ScanBss &bss, ByteView rsn, StationBss &selected) n
 void select_personal_bss(void *context, const ScanBss &bss) noexcept {
     auto &selection = *static_cast<PersonalScan *>(context);
     auto &selected = selection.selected;
-    if (!matches_personal_network(bss, selection.ssid, selection.bssid)) return;
+    // The rank accepts only access points that macOS chose for this network, so they need no name in the beacon.
+    ScanBss named = bss;
+    if (selection.rank && hidden_ssid(bss.ssid)) named.ssid = selection.ssid;
+    if (!matches_personal_network(named, selection.ssid, selection.bssid)) return;
     const uint32_t rank = selection.rank ? selection.rank(selection.rank_context, bss) : 0;
     if (rank == UINT32_MAX || (selection.found &&
         (rank > selection.selected_rank || (rank == selection.selected_rank && bss.rssi <= selected.rssi)))) return;
     const auto rsn = find_ie(bss.information_elements, 48);
     if (!selection.open && !rsn_personal(rsn, selection.sae)) return;
     copy_personal_bss(bss, selection.open ? ByteView{} : rsn, selected);
-    if (selection.on_selected) selection.on_selected(selection.selected_context, bss);
+    if (selection.on_selected) selection.on_selected(selection.selected_context, named);
     selection.selected_rank = rank;
     selection.found = true;
 }
