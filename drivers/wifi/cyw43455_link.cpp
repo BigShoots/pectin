@@ -273,16 +273,22 @@ bool ControlLink::scan(sdio::Dat1Interrupt *dat1, ScanReport report, void *conte
     kpi_clock_get_uptime(&uptime);
     kpi_nanoseconds_to_absolutetime(timeout_us * 1000, &timeout_abs);
     const auto start = probe_usec();
+    auto tx = TxRing::Idle;
     while (scan_pending_ && probe_usec() - start < timeout_us) {
-        if (dat1 && !drain_ && !dat1->wait(uptime + timeout_abs)) break;
-        uint32_t signals = 0, mailbox = 0;
-        if (!poll(signals, mailbox)) return false;
-        if (drain_) {
-            SdpcmHeader header{};
-            if (!receive(header)) return false;
-            drain_ = header.size != 0;
+        if (dat1 && !drain_ && tx != TxRing::More) {
+            uint64_t wake = uptime + timeout_abs;
+            if (tx == TxRing::Retry) {
+                // The firmware has no room. Its next frame can report some, but does not have to come soon.
+                uint64_t now = 0, pause = 0;
+                kpi_clock_get_uptime(&now);
+                kpi_nanoseconds_to_absolutetime(1000000, &pause);
+                wake = now + pause;
+            }
+            (void)dat1->wait(wake);
         }
-        if (!drain_ && scan_pending_) {
+        if (!service()) return false;
+        tx = service_tx_ring_ && station_ == Station::Connected ? service_tx_ring_(input_context_) : TxRing::Idle;
+        if (!drain_ && scan_pending_ && tx != TxRing::More) {
             if (dat1) {
                 if (!dat1->rearm_after_drain()) return false;
             } else {

@@ -723,11 +723,10 @@ void service_station_state(NativeStation &station, ControlLink::Station &prev_st
     prev_state = cur;
 }
 
-enum class TxRingState { Idle, More, Retry };
-
-TxRingState service_tx_ring(NativeStation &station) noexcept {
+ControlLink::TxRing service_tx_ring(NativeStation &station) noexcept {
+    using TxRing = ControlLink::TxRing;
     auto &endpoint = station.endpoint;
-    if (!endpoint.tx) return TxRingState::Idle;
+    if (!endpoint.tx) return TxRing::Idle;
     bool more = false;
     for (unsigned n = 0; n < 64; ++n) {
         IOSkywalkPacket *packet = nullptr;
@@ -736,7 +735,7 @@ TxRingState service_tx_ring(NativeStation &station) noexcept {
         kpi_IOLockUnlock(endpoint.lock);
         if (!packet) break;
         const auto tx = transmit_skywalk_packet(station.radio, *endpoint.tx, *packet);
-        if (tx == PacketTransmission::Retry) return TxRingState::Retry;
+        if (tx == PacketTransmission::Retry) return TxRing::Retry;
         if (tx == PacketTransmission::Sent) {
             ++station.tx_ok;
             endpoint.tx_packets = station.tx_ok;
@@ -749,7 +748,7 @@ TxRingState service_tx_ring(NativeStation &station) noexcept {
         more = (endpoint.tx_head != endpoint.tx_tail);
         kpi_IOLockUnlock(endpoint.lock);
     }
-    return more ? TxRingState::More : TxRingState::Idle;
+    return more ? TxRing::More : TxRing::Idle;
 }
 
 void service_link_quality(NativeStation &station, int16_t rssi, uint64_t now) noexcept {
@@ -809,7 +808,7 @@ void worker(void *context) noexcept {
         service_roam(*station, prev_state);
         service_station_state(*station, prev_state);
         const auto tx_state = service_tx_ring(*station);
-        const bool tx_busy = (tx_state != TxRingState::Idle);
+        const bool tx_busy = (tx_state != ControlLink::TxRing::Idle);
         const bool rx_more = station->radio.has_rx_pending();
         if (irq_ok && (station->rx_ok != rx_before || station->tx_ok != tx_before))
             station->irq.note_progress();
@@ -849,9 +848,9 @@ void worker(void *context) noexcept {
             station->reported_rx = station->rx_ok;
         }
         if (irq_ok) {
-            if (tx_state == TxRingState::More || rx_more || station->join_retry_pending) continue;
+            if (tx_state == ControlLink::TxRing::More || rx_more || station->join_retry_pending) continue;
             if (station->irq.rearm_after_drain()) {
-                const uint64_t wait_ms = (tx_state == TxRingState::Retry) ? 1u
+                const uint64_t wait_ms = (tx_state == ControlLink::TxRing::Retry) ? 1u
                     : ((st == ControlLink::Station::Joining || st == ControlLink::Station::Associated) ? 50u
                        : (st == ControlLink::Station::Connected ? 1000u : 60000u));
                 (void)station->irq.wait(make_deadline_ms(wait_ms));
@@ -962,6 +961,9 @@ bool start_native_station(bool is_d0, const MmioRegion &firmware,
         if (start_radio(station->host, station->bus, cores, firmware, descriptor, station->radio,
                         station->endpoint.address) &&
             station->radio.prepare_station(receive_frame, nullptr, on_roam_started, station)) {
+            station->radio.send_during_scans([](void *context) noexcept {
+                return service_tx_ring(*static_cast<NativeStation *>(context));
+            });
             mem_copy(station->endpoint.radio_address, station->endpoint.address,
                      sizeof(station->endpoint.radio_address));
             read_firmware_channels(station->radio, station->endpoint.channels);

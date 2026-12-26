@@ -41,6 +41,7 @@ struct Firmware {
     unsigned visible_from_scan = 0; // Number of the first scan that finds the network. 0 is never.
     std::vector<unsigned> scans;    // Channels in each scan.
     unsigned joins = 0;
+    unsigned data_frames = 0;
 
     bool alive() const { return test_clock_us < deadline; }
     bool ready() const { return !frames.empty() && frames.front().at <= test_clock_us; }
@@ -51,12 +52,13 @@ struct Firmware {
         frame[5] = channel;
         frame[9] = credit;
         std::copy(body.begin(), body.end(), frame.begin() + kSdpcmHeader);
-        frames.push_back({at, frame});
+        const auto later = std::find_if(frames.begin(), frames.end(), [&](const Packet &other) { return other.at > at; });
+        frames.insert(later, {at, frame});
     }
 
-    void push_scan_event(uint64_t at, uint32_t status, uint16_t id, const std::vector<uint8_t> &record) {
-        constexpr unsigned bdc = 4, message = 24, payload = 48;
-        std::vector<uint8_t> body(bdc + message + payload + 12 + record.size());
+    void push_event(uint64_t at, uint32_t type, uint32_t status, const std::vector<uint8_t> &payload) {
+        constexpr unsigned bdc = 4, message = 24, details = 48;
+        std::vector<uint8_t> body(bdc + message + details + payload.size());
         body[0] = 0x20;
         auto *event = &body[bdc];
         const uint8_t header[]{0x88, 0x6c, 0x80, 0x01};
@@ -68,16 +70,29 @@ struct Firmware {
         const auto big_endian = [&](unsigned at_byte, uint32_t value) {
             for (unsigned i = 0; i < 4; ++i) fields[at_byte + i] = static_cast<uint8_t>(value >> (24 - 8 * i));
         };
-        const uint32_t bytes = static_cast<uint32_t>(12 + record.size());
-        big_endian(4, kEscanEvent);
+        big_endian(4, type);
         big_endian(8, status);
-        big_endian(20, bytes);
-        auto *result = fields + payload;
-        store_le32(result, bytes);
-        store_le16(result + 8, id);
-        store_le16(result + 10, record.empty() ? 0 : 1);
-        std::copy(record.begin(), record.end(), result + 12);
+        big_endian(20, static_cast<uint32_t>(payload.size()));
+        std::copy(kBssid, kBssid + 6, fields + 24);
+        std::copy(payload.begin(), payload.end(), fields + details);
         push(at, kSdpcmEventChannel, body);
+    }
+
+    void push_scan_event(uint64_t at, uint32_t status, uint16_t id, const std::vector<uint8_t> &record) {
+        std::vector<uint8_t> result(12 + record.size());
+        store_le32(&result[0], static_cast<uint32_t>(result.size()));
+        store_le16(&result[8], id);
+        store_le16(&result[10], record.empty() ? 0 : 1);
+        std::copy(record.begin(), record.end(), result.begin() + 12);
+        push_event(at, kEscanEvent, status, result);
+    }
+
+    // The credit for more frames arrives with the next frame from the firmware, here an answer after 5 ms.
+    void data() {
+        ++data_frames;
+        std::vector<uint8_t> answer(4 + 60);
+        answer[0] = 0x20;
+        push(test_clock_us + 5000, kSdpcmDataChannel, answer);
     }
 
     static std::vector<uint8_t> network() {
@@ -98,6 +113,7 @@ struct Firmware {
 
     void command(const uint8_t *frame) {
         credit = static_cast<uint8_t>(frame[4] + 9);
+        if (frame[5] == kSdpcmDataChannel) return data();
         const uint8_t *bcdc = frame + kSdpcmHeader, *data = bcdc + kBcdcHeader;
         std::vector<uint8_t> reply(kBcdcHeader + 1500);
         std::copy(bcdc, bcdc + kBcdcHeader, reply.begin());
@@ -106,7 +122,10 @@ struct Firmware {
         push(test_clock_us, kSdpcmControlChannel, reply);
         if (load_le32(bcdc) != kSetIovar) return;
         const auto *name = reinterpret_cast<const char *>(data);
-        if (!std::strcmp(name, "join")) ++joins;
+        if (!std::strcmp(name, "join")) {
+            ++joins;
+            push_event(test_clock_us, kSetSsidEvent, kEventSuccess, {});
+        }
         if (std::strcmp(name, "escan")) return;
         const auto *request = data + sizeof("escan");
         const uint16_t id = load_le16(request + 6);
@@ -126,9 +145,17 @@ Firmware *firmware = nullptr;
 namespace pectin::sdio {
 Bcm2712Host::~Bcm2712Host() = default;
 void Bcm2712Host::begin_firmware_probe() noexcept { firmware->deadline = test_clock_us + kTransportLimitUs; }
-bool Dat1Interrupt::start() noexcept { return true; }
+bool Dat1Interrupt::start() noexcept {
+    ++count_;
+    return true;
+}
 bool Dat1Interrupt::rearm_after_drain() noexcept { return true; }
-bool Dat1Interrupt::wait(uint64_t) noexcept { return true; }
+bool Dat1Interrupt::wait(uint64_t deadline) noexcept {
+    const uint64_t next = firmware->frames.empty() ? deadline : std::min(deadline, firmware->frames.front().at);
+    test_clock_us = std::max(test_clock_us, next);
+    return next < deadline;
+}
+Dat1Interrupt::~Dat1Interrupt() = default;
 } // namespace pectin::sdio
 
 namespace pectin::wifi {
@@ -218,10 +245,60 @@ void test_missing_network_keeps_transport() {
     }
 }
 
+struct Traffic {
+    ControlLink *link;
+    unsigned queued;
+    unsigned sent = 0;
+    unsigned received = 0;
+    uint64_t last_sent_us = 0;
+};
+
+ControlLink::TxRing send_queued(void *context) noexcept {
+    auto &traffic = *static_cast<Traffic *>(context);
+    const uint8_t frame[1000]{};
+    while (traffic.queued) {
+        const auto result = traffic.link->send_data({frame, sizeof(frame)});
+        if (result == ControlLink::Tx::Blocked) return ControlLink::TxRing::Retry;
+        CHECK(result == ControlLink::Tx::Sent);
+        --traffic.queued;
+        ++traffic.sent;
+        traffic.last_sent_us = test_clock_us;
+    }
+    return ControlLink::TxRing::Idle;
+}
+
+void test_data_during_scan() {
+    Firmware radio;
+    radio.visible_from_scan = 1;
+    firmware = &radio;
+    sdio::Bcm2712Host host;
+    sdio::Dat1Interrupt irq(host);
+    Backplane bus(host);
+    ControlLink link(bus);
+    host.begin_firmware_probe();
+    (void)link.ready(0);
+    host.begin_firmware_probe();
+    Traffic traffic{&link, 200};
+    const auto receive = [](void *context, ByteView) { ++static_cast<Traffic *>(context)->received; };
+    CHECK(link.prepare_station(receive, nullptr, nullptr, &traffic));
+    link.send_during_scans(send_queued);
+    StationBss selected;
+    CHECK(link.join_native({kSsid, sizeof(kSsid)}, {}, kAnyBssid, selected, false, true, nullptr, 0, false));
+    CHECK(link.service() && link.station() == ControlLink::Station::Connected);
+
+    CHECK(!traffic.sent);
+    const uint64_t start = test_clock_us;
+    CHECK(link.passive_scan(&irq));
+    CHECK(!traffic.queued && radio.data_frames == 200 && traffic.received == 200);
+    const uint64_t scan_us = kAllChannels * radio.channel_us;
+    CHECK(traffic.last_sent_us - start < scan_us / 10 && test_clock_us - start >= scan_us);
+}
+
 } // namespace
 
 int main() {
     test_join_scans();
     test_missing_network_keeps_transport();
+    test_data_during_scan();
     std::puts("native Wi-Fi link tests passed");
 }

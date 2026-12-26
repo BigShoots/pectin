@@ -17,6 +17,9 @@ public:
     bool ready(uint32_t core) noexcept;
     enum class Station : uint8_t { Idle, Joining, Associated, Connected, Roaming, Failed };
     enum class Tx : uint8_t { Sent, Blocked, Failed };
+    enum class TxRing : uint8_t { Idle, More, Retry };
+    // Sends queued packets. A scan holds the radio worker for seconds and calls this in between.
+    using ServiceTxRing = TxRing (*)(void *) noexcept;
     using ReceiveData = void (*)(void *, ByteView);
     using ExternalAuth = void (*)(void *, unsigned, ByteView);
     using RoamStarted = void (*)(void *);
@@ -31,6 +34,7 @@ public:
     ByteView read_chanspecs(uint8_t *data, uint32_t capacity) noexcept;
     bool read_channel_info(uint16_t chanspec, uint32_t &info) noexcept;
     bool prepare_station(ReceiveData receive, ExternalAuth auth, RoamStarted roam, void *context) noexcept;
+    void send_during_scans(ServiceTxRing service) noexcept { service_tx_ring_ = service; }
     bool join_personal(ByteView ssid, ByteView rsn, const uint8_t *wanted_bssid, StationBss &bss, bool sae,
                        CandidateRank rank = nullptr, void *rank_context = nullptr) noexcept;
     bool join_native(ByteView ssid, ByteView rsn, const uint8_t *wanted_bssid, StationBss &bss, bool sae,
@@ -99,6 +103,7 @@ private:
     ReceiveData input_ = nullptr;
     ExternalAuth external_auth_ = nullptr;
     RoamStarted roam_started_ = nullptr;
+    ServiceTxRing service_tx_ring_ = nullptr;
     void *input_context_ = nullptr;
     Station station_ = Station::Idle;
     uint8_t bssid_[6]{};
