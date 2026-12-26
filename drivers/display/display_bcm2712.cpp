@@ -299,7 +299,8 @@ void hvs_eof_irq_handler(OSObject *, void *, IOService *, int) noexcept {
     if (to_mask) g_hvs_intc.wr32(kL2CpuMaskSet, to_mask);
     g_hvs_intc.wr32(kL2CpuClear, st);
     uint64_t now_ticks = 0ULL;
-    if (st & keep_mask) __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now_ticks));
+    // Unlike the counter register, this excludes sleep, as the clocks of the clients do.
+    if (st & keep_mask) now_ticks = kpi_mach_absolute_time();
     const uint32_t pri_bit = hvs_eof_bit(g_primary.hvs_ch);
     const uint32_t sec_bit = (g_secondary.hvs_ch != g_primary.hvs_ch)
         ? hvs_eof_bit(g_secondary.hvs_ch) : 0u;
@@ -2446,9 +2447,7 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             if (!args->scalarOutput || args->scalarOutputCount < 1u) {
                 ret = kIOReturnBadArgument;
             } else {
-                uint64_t ticks = 0ULL;
-                asm volatile("mrs %0, cntpct_el0" : "=r"(ticks));
-                args->scalarOutput[0] = ticks;
+                args->scalarOutput[0] = kpi_mach_absolute_time();
                 args->scalarOutputCount = 1u;
                 ret = kIOReturnSuccess;
             }
