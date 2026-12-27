@@ -432,25 +432,33 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             return rc;
         }
         case PECTIN_REGISTER_SCANOUT_CONVERSION: { /* REGISTER_SCANOUT_CONVERSION(surface id, BGRA BO, bytes per row) */
-            if (args->scalarInputCount != 3u || !args->scalarInput) return kIOReturnBadArgument;
+            if (args->scalarInputCount != 4u || !args->scalarInput) return kIOReturnBadArgument;
             const auto *input = args->scalarInput;
-            if ((input[0] | input[1] | input[2]) > 0xffffffffu) return kIOReturnBadArgument;
+            if ((input[0] | input[1] | input[2] | input[3]) > 0xffffffffu) return kIOReturnBadArgument;
             const auto task = client_task(self);
             const auto owner = uc_owner(self);
             if (!display::owns_dual_presentation(task, owner)) return kIOReturnUnsupported;
             display::direct_forget(static_cast<uint32_t>(input[0]));
             return v3d::register_scanout_conversion(static_cast<uint32_t>(input[0]), task, owner,
-                                                  static_cast<uint32_t>(input[1]), static_cast<uint32_t>(input[2]))
+                                                  static_cast<uint32_t>(input[1]), static_cast<uint32_t>(input[2]),
+                                                  static_cast<uint32_t>(input[3]))
                 ? kIOReturnSuccess : kIOReturnBadArgument;
         }
         case PECTIN_DIRECT_SCANOUT: { /* DIRECT_SCANOUT: (0, surface, width, height, pitch, display) -> index, gpu va, size, handle
                      *                 (1, surface, index[, seqno, display]): drawn, or being drawn by that job.
-                     *                 (2, surface, index, 0, display): given up. Bit 8 requests a full redraw after history loss, bits 16 and up are the nits of white in HDR10.
+                     *                 (2, surface, index, untouched, display): given up, 1 if no GPU job was sent. Bit 8 requests a full redraw after history loss, bits 16 and up are the nits of white in HDR10.
                      *                 (3, surface, 0): has a new picture that its next swap must copy.
                      *                 (4, surface, 0) -> ticket: its picture is drawn later, a swap has to wait.
                      *                 (5, surface, ticket): drawn or given up. Carries out a swap that waited.
                      *                 (6, surface, ticket) -> whether its swap waits.
-                     *                 (7, surface, 0) -> the display that its next picture can be drawn to, 2: none. */
+                     *                 (7, surface, 0) -> the display that its next picture can be drawn to, 2: none.
+                     *                 (8, 0, change, change) -> display, surface, change: sleeps until the picture on a
+                     *                 display has another tint than macOS wants. The inputs are changes given up for
+                     *                 each display. Needs a connection of its own: display::tint_wait().
+                     *                 (9, ...): like 0, for that picture. Shown without a swap.
+                     *                 (10, 0, 0, 0, display) -> tint, nits of white, matrix.
+                     *                 (11, surface, conversion, pitch, tint, display): shows that picture again from its new
+                     *                 conversion, or without one. 0 and 9 -> also the tint and the matrix (32.32, by rows). */
             if (!args->scalarInput || args->scalarInputCount < 3u) return kIOReturnBadArgument;
             const auto *in = args->scalarInput;
             for (uint32_t i = 0; i < args->scalarInputCount && i < 6u; ++i) {
@@ -461,14 +469,48 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             const auto sid = static_cast<uint32_t>(in[1]);
             if (in[0] == 1u || in[0] == 2u) {
                 return display::direct_finish(task, owner, args->scalarInputCount > 4u ? static_cast<uint32_t>(in[4]) : 0u, sid,
-                                              static_cast<uint32_t>(in[2]), in[0] == 1u,
+                                              static_cast<uint32_t>(in[2]),
+                                              in[0] == 1u ? display::DirectDraw::drawn
+                                              : args->scalarInputCount > 3u && in[3] == 1u ? display::DirectDraw::untouched
+                                              : display::DirectDraw::failed,
                                               args->scalarInputCount > 3u ? in[3] : 0ULL)
                     ? kIOReturnSuccess : kIOReturnUnsupported;
             }
             if (in[0] == 3u) {
                 if (!display::owns_dual_presentation(task, owner)) return kIOReturnUnsupported;
                 display::direct_forget(sid);
+                v3d::drop_tinted_conversion(sid, task, owner);
                 return kIOReturnSuccess;
+            }
+            if (in[0] == 8u) {
+                if (args->scalarInputCount < 4u || !args->scalarOutput || args->scalarOutputCount < 3u) return kIOReturnBadArgument;
+                const uint32_t given_up[2] = {static_cast<uint32_t>(in[2]), static_cast<uint32_t>(in[3])};
+                uint32_t which = 0u, surface = 0u, change = 0u;
+                const IOReturn ret = display::tint_wait(task, owner, given_up, which, surface, change);
+                args->scalarOutput[0] = which;
+                args->scalarOutput[1] = surface;
+                args->scalarOutput[2] = change;
+                args->scalarOutputCount = 3u;
+                return ret;
+            }
+            if (in[0] == 10u) {
+                if (args->scalarInputCount < 5u || !args->scalarOutput || args->scalarOutputCount < 11u) return kIOReturnBadArgument;
+                display::tint::Matrix matrix;
+                uint32_t white = 0u;
+                args->scalarOutput[0] = display::tint_of(static_cast<uint32_t>(in[4]), matrix, white);
+                args->scalarOutput[1] = white;
+                for (uint32_t i = 0; i < 9u; ++i) args->scalarOutput[2u + i] = static_cast<uint64_t>(matrix.m[i]);
+                args->scalarOutputCount = 11u;
+                return kIOReturnSuccess;
+            }
+            if (in[0] == 11u) {
+                if (args->scalarInputCount < 6u) return kIOReturnBadArgument;
+                if (!display::owns_dual_presentation(task, owner)) return kIOReturnUnsupported;
+                if (!in[2]) v3d::drop_tinted_conversion(sid, task, owner);
+                else if (!v3d::register_scanout_conversion(sid, task, owner, static_cast<uint32_t>(in[2]),
+                                                           static_cast<uint32_t>(in[3]), static_cast<uint32_t>(in[4])))
+                    return kIOReturnBadArgument;
+                return display::show_again(task, owner, static_cast<uint32_t>(in[5]), sid);
             }
             if (in[0] == 4u) {
                 if (!args->scalarOutput || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
@@ -495,7 +537,9 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 args->scalarOutputCount = 1u;
                 return kIOReturnSuccess;
             }
-            if (in[0] != 0u || args->scalarInputCount < 5u || !args->scalarOutput || args->scalarOutputCount < 4u) {
+            const bool again = in[0] == 9u;
+            if ((in[0] != 0u && !again) || args->scalarInputCount < 5u || !args->scalarOutput ||
+                args->scalarOutputCount < 14u) {
                 return kIOReturnBadArgument;
             }
             display::ScanoutBuffer buf;
@@ -503,7 +547,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             bool lost = false;
             const uint32_t which = args->scalarInputCount > 5u ? static_cast<uint32_t>(in[5]) : 0u;
             const auto r = display::direct_acquire(task, owner, which, sid, static_cast<uint32_t>(in[2]),
-                                                   static_cast<uint32_t>(in[3]), static_cast<uint32_t>(in[4]), buf, lost);
+                                                   static_cast<uint32_t>(in[3]), static_cast<uint32_t>(in[4]), buf, lost, again);
             if (r == display::ScanoutResult::kBusy) return kIOReturnBusy;
             if (r != display::ScanoutResult::kOk) return kIOReturnUnsupported;
             v3d::BoCreateResult res{};
@@ -513,14 +557,16 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 ? (fb.phys_addr == buf.phys && v3d::map_screen_buffer(which, 0u, fb.phys_addr, fb.size, res))
                 : v3d::map_screen_buffer(which, 1u, buf.phys, buf.size, res);
             if (!mapped) {
-                (void)display::direct_finish(task, owner, which, sid, buf.index, false, 0ULL);
+                (void)display::direct_finish(task, owner, which, sid, buf.index, display::DirectDraw::failed, 0ULL);
                 return kIOReturnNoMemory;
             }
             args->scalarOutput[0] = buf.index | (lost ? 0x100u : 0u) | buf.hdr_white << 16;
             args->scalarOutput[1] = res.gpu_va;
             args->scalarOutput[2] = buf.size;
             args->scalarOutput[3] = res.handle;
-            args->scalarOutputCount = 4u;
+            args->scalarOutput[4] = buf.tint;
+            for (uint32_t i = 0; i < 9u; ++i) args->scalarOutput[5u + i] = static_cast<uint64_t>(buf.matrix.m[i]);
+            args->scalarOutputCount = 14u;
             return kIOReturnSuccess;
         }
         default:

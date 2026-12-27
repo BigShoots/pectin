@@ -2,6 +2,7 @@
 /* Raspberry Pi 5 (BCM2712) HDMI Display / IOBootFramebuffer bring-up. */
 
 #include <stdint.h>
+#include "tint.hpp"
 #include "transfer.hpp"
 
 namespace pectin {
@@ -81,6 +82,8 @@ struct ScanoutBuffer {
     uint64_t phys;    /* physical address of `index` */
     uint32_t size;    /* stride * height */
     uint32_t hdr_white;   /* as in FramebufferDesc: holds 10-bit PQ pixels when not 0 */
+    uint32_t tint;        /* number of the matrix that the picture has to be converted with, see tint::Displays */
+    tint::Matrix matrix;
 };
 /* Waits (up to timeout_us) until the previous flip has been taken over by the display. */
 ScanoutResult scanout_acquire(uintptr_t owner, uint64_t timeout_us, ScanoutBuffer &out) noexcept;
@@ -90,9 +93,19 @@ ScanoutResult scanout_flip(uintptr_t owner, uint32_t index, uint32_t *out_frame)
 void scanout_release(uintptr_t owner) noexcept;
 /* The display (0 or 1) that a surface's next picture goes to. 2: not known, or it cannot be drawn there directly. */
 uint32_t direct_display(void *task, uintptr_t owner, uint32_t sid) noexcept;
-/* draw a surface's picture straight into that display's back buffer; its swap then only flips */
+/* draw a surface's picture straight into that display's back buffer; its swap then only flips.
+ * again: the picture on the screen, with the matrix that macOS has set since. It is shown without a swap.
+ * kBusy: macOS has a newer one. */
 ScanoutResult direct_acquire(void *task, uintptr_t owner, uint32_t display, uint32_t sid, uint32_t width,
-                             uint32_t height, uint32_t pitch, ScanoutBuffer &out, bool &lost) noexcept;
+                             uint32_t height, uint32_t pitch, ScanoutBuffer &out, bool &lost, bool again = false) noexcept;
+/* Sleeps until the picture on a display has another matrix than the display should have. For the process that draws,
+ * on a connection that it does not draw with. */
+int32_t tint_wait(void *task, uintptr_t owner, const uint32_t (&given_up)[2], uint32_t &display, uint32_t &sid,
+                  uint32_t &change) noexcept;
+/* The matrix of a display, its number and the nits of white in HDR10. */
+uint32_t tint_of(uint32_t display, tint::Matrix &matrix, uint32_t &hdr_white) noexcept;
+/* Copies the picture on the screen again, after its conversion has changed. */
+int32_t show_again(void *task, uintptr_t owner, uint32_t display, uint32_t sid) noexcept;
 void direct_forget(uint32_t sid) noexcept;
 /* A picture that the driver draws later. 0: its swap cannot be held back. */
 uint32_t awaited_open(void *task, uintptr_t owner, uint32_t sid) noexcept;
@@ -100,7 +113,8 @@ uint32_t awaited_open(void *task, uintptr_t owner, uint32_t sid) noexcept;
 bool awaited_swapped(void *task, uintptr_t owner, uint32_t ticket) noexcept;
 /* It is drawn or given up. Carries out a swap that came in the meantime. */
 bool awaited_close(void *task, uintptr_t owner, uint32_t sid, uint32_t ticket, int32_t &swap) noexcept;
-bool direct_finish(void *task, uintptr_t owner, uint32_t display, uint32_t sid, uint32_t index, bool drawn, uint64_t seqno) noexcept;
+enum class DirectDraw { drawn, failed, untouched };
+bool direct_finish(void *task, uintptr_t owner, uint32_t display, uint32_t sid, uint32_t index, DirectDraw draw, uint64_t seqno) noexcept;
 /* the GPU queue: job 'seqno' is over. A picture swapped before that is shown now. */
 void direct_job_done(uint64_t seqno, bool ok) noexcept;
 IOMemoryDescriptor *retain_scanout_memory(uint32_t index, uint32_t display = 0u) noexcept;

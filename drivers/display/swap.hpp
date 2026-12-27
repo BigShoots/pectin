@@ -59,6 +59,13 @@ struct ConversionHistory {
         invalid = true;
     }
 
+    // The end of a direct draw. A buffer that is given back untouched still holds what it held. One that a GPU job
+    // was sent for does not count as untouched, however early that job stopped.
+    void finish(bool current, DirectDraw draw) noexcept {
+        if (draw == DirectDraw::untouched || (current && draw == DirectDraw::drawn)) return;
+        failed();
+    }
+
     void expire() noexcept {
         __atomic_fetch_add(&stats.expired, 1ULL, __ATOMIC_RELAXED);
         invalid = true;
@@ -160,6 +167,12 @@ struct AwaitedSwaps {
             pictures[i].displays |= 1u << display;
             return true;
         }
+        return false;
+    }
+
+    bool drawing(uint32_t surface) const noexcept {
+        for (uint32_t i = 0; i < count; ++i)
+            if (pictures[i].surface == surface) return true;
         return false;
     }
 

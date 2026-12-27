@@ -41,6 +41,9 @@ uint64_t mf_stream_position(void);
 void mf_stream_wait(uint64_t position);
 void mf_stream_drain(void);
 
+/* A thread beside the stream's, with the same stack and the fixed priority of the caller. */
+bool mf_thread_start(const char *name, void *(*run)(void *), void *arg);
+
 bool mf_stream_here(void);   /* on the stream's own thread */
 void mf_stream_lock(void);   /* no effect on the stream's own thread, which holds it while an operation runs */
 void mf_stream_unlock(void);

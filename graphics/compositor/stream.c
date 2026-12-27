@@ -124,8 +124,7 @@ set_priority(integer_t wanted)
 static void *
 stream_main(void *arg)
 {
-   pthread_setname_np("pectin.graphics.stream");
-   set_priority((integer_t)(intptr_t)arg);
+   (void)arg;
    uint64_t t = 0;
    for (;;) {
       const uint64_t head = atomic_load_explicit(&g.head, memory_order_acquire);
@@ -158,6 +157,49 @@ stream_main(void *arg)
    return NULL;
 }
 
+struct start {
+   const char *name;
+   void *(*run)(void *);
+   void *arg;
+   integer_t priority;
+};
+
+static void *
+thread_main(void *arg)
+{
+   const struct start s = *(struct start *)arg;
+   free(arg);
+   pthread_setname_np(s.name);
+   set_priority(s.priority);
+   return s.run(s.arg);
+}
+
+/* At the fixed priority of the caller, who may have to wait for what the thread does. */
+static bool
+start_thread(pthread_t *thread, const char *name, void *(*run)(void *), void *arg)
+{
+   struct start *s = malloc(sizeof(*s));
+   if (!s)
+      return false;
+   *s = (struct start){ name, run, arg, fixed_priority() };
+   pthread_attr_t attr;
+   pthread_attr_init(&attr);
+   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+   pthread_attr_setstacksize(&attr, 8u << 20);   /* shaders compile on it */
+   const bool ok = !pthread_create(thread, &attr, thread_main, s);
+   pthread_attr_destroy(&attr);
+   if (!ok)
+      free(s);
+   return ok;
+}
+
+bool
+mf_thread_start(const char *name, void *(*run)(void *), void *arg)
+{
+   pthread_t thread;
+   return start_thread(&thread, name, run, arg);
+}
+
 static void
 start_once(void *run)
 {
@@ -166,13 +208,8 @@ start_once(void *run)
    if (!g.ring || !g.wake)
       return;
    g.run = (bool (*)(const struct mf_stream_op *))run;
-   pthread_attr_t attr;
-   pthread_attr_init(&attr);
-   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-   pthread_attr_setstacksize(&attr, 8u << 20);   /* shaders compile on it */
-   if (!pthread_create(&g.thread, &attr, stream_main, (void *)(intptr_t)fixed_priority()))
+   if (start_thread(&g.thread, "pectin.graphics.stream", stream_main, NULL))
       atomic_store(&g.running, true);
-   pthread_attr_destroy(&attr);
 }
 
 bool

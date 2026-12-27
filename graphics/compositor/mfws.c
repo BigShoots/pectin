@@ -4121,6 +4121,31 @@ mfws_draw(uint32_t conn, const struct mfws_draw *d)
    return r;
 }
 
+int
+mfws_draw_alone(uint32_t conn, const struct mfws_draw *d, uint64_t *seq)
+{
+   *seq = 0;
+   if (!mfws_enabled())
+      return 0;
+   pthread_mutex_lock(&g_lock);
+   int r = 0;
+   if (g_batch.active || g_parked.active) {
+      r = MFWS_OPEN;
+   } else if (init_locked(conn)) {
+      r = draw_locked(d);
+      if (g_batch.active) {
+         submit_batch_locked(false);
+         const struct sub_slot *sl = &g_slots[g_last_slot];
+         if (g_dead)
+            r = 0;
+         else if (r && has_async_v2() && sl->pending)
+            *seq = sl->seqno;
+      }
+   }
+   pthread_mutex_unlock(&g_lock);
+   return r;
+}
+
 void
 mfws_wrote(uint32_t handle, uint64_t gen)
 {

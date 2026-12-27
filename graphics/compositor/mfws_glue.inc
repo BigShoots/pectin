@@ -654,8 +654,8 @@ static int rv_gpu_copy_quad_ex(PectinV3DTexture *src, PectinV3DTexture *dst,
     if (!rv_gpu_surface(&d.dst, dst, 1, NULL)) return 0;
     if (!rv_gpu_surface(&d.tex[0], src, 0, NULL)) return 0;
     if (d.tex[0].fmt == MFWS_FMT_RGBA16F) d.tex[0].fmt = MFWS_FMT_RGBA16F_RAW;
-    float hdr[MFWS_CPROG_FLOATS];
-    if (d.dst.fmt == MFWS_FMT_BGR10A2) mfws_hdr10_colors(&d.tex[0], dst->_hdrWhite, hdr);
+    float colors[MFWS_CPROG_FLOATS];
+    if (d.dst.fmt == MFWS_FMT_BGR10A2 || dst->_tint) mfws_display_colors(&d.tex[0], dst->_hdrWhite, dst->_tint, colors);
     d.tex[0].normalized = 0;
     d.tex[0].linear = 0;
     d.op = MFWS_OP_COPY_CLAMP;
@@ -683,19 +683,17 @@ static int rv_gpu_copy_quad_ex(PectinV3DTexture *src, PectinV3DTexture *dst,
     return 0;
 }
 
-/* stagedamage: copy 'n' rectangles {x0, y0, x1, y1} of 'src' to the same place in 'dst' (equal sizes) with
- * the full-surface copy's shader, one texel per pixel. The rest of 'dst' is kept. */
-static int rv_gpu_copy_rects(PectinV3DTexture *src, PectinV3DTexture *dst, int rects[][4], int n) {
+/* seq: NULL to add the copy to the open job, or as in mfws_draw_alone, whose result it then returns */
+static int rv_gpu_copy_same_place(PectinV3DTexture *src, PectinV3DTexture *dst, int rects[][4], int n, uint64_t *seq) {
     if (!mfws_enabled() || !gDev.conn || !src || !dst || src->_contents == dst->_contents ||
-        src->_width != dst->_width || src->_height != dst->_height || n > RV_SD_MAX_RECTS) return 0;
-    if (n <= 0) return 1;
+        src->_width != dst->_width || src->_height != dst->_height) return 0;
     struct mfws_draw d;
     memset(&d, 0, sizeof(d));
     if (!rv_gpu_surface(&d.dst, dst, 1, NULL)) return 0;
     if (!rv_gpu_surface(&d.tex[0], src, 0, NULL)) return 0;
     if (d.tex[0].fmt == MFWS_FMT_RGBA16F) d.tex[0].fmt = MFWS_FMT_RGBA16F_RAW;
-    float hdr[MFWS_CPROG_FLOATS];
-    if (d.dst.fmt == MFWS_FMT_BGR10A2) mfws_hdr10_colors(&d.tex[0], dst->_hdrWhite, hdr);
+    float colors[MFWS_CPROG_FLOATS];
+    if (d.dst.fmt == MFWS_FMT_BGR10A2 || dst->_tint) mfws_display_colors(&d.tex[0], dst->_hdrWhite, dst->_tint, colors);
     d.op = MFWS_OP_COPY_CLAMP;
     d.in[0] = MFWS_IN_TEX;
     d.blend = MFWS_BLEND_NONE;
@@ -715,9 +713,25 @@ static int rv_gpu_copy_rects(PectinV3DTexture *src, PectinV3DTexture *dst, int r
     }
     d.verts = v;
     d.count = (uint32_t)(6 * n);
-    if (!mfws_draw((uint32_t)gDev.conn, &d)) return 0;
-    rv_tex_mark_gpu_wrote(dst, gIsWindowServer ? 1 : 0);
-    return 1;
+    return seq ? mfws_draw_alone((uint32_t)gDev.conn, &d, seq) : mfws_draw((uint32_t)gDev.conn, &d);
+}
+
+/* stagedamage: copy 'n' rectangles {x0, y0, x1, y1} of 'src' to the same place in 'dst' (equal sizes) with
+ * the full-surface copy's shader, one texel per pixel. The rest of 'dst' is kept. */
+static int rv_gpu_copy_rects(PectinV3DTexture *src, PectinV3DTexture *dst, int rects[][4], int n) {
+    if (n > 0 && n <= RV_SD_MAX_RECTS) {
+        const int done = rv_gpu_copy_same_place(src, dst, rects, n, NULL);
+        if (done) rv_tex_mark_gpu_wrote(dst, gIsWindowServer ? 1 : 0);
+        return done;
+    }
+    return n <= 0 && mfws_enabled() && gDev.conn && src && dst;
+}
+
+/* The whole surface, as a job of its own from another thread than the one that draws the desktop (mfws_draw_alone).
+ * What the driver knows about its textures is that thread's, so 'dst' has to be a wrapper that only the caller uses. */
+static int rv_gpu_copy_alone(PectinV3DTexture *src, PectinV3DTexture *dst, uint64_t *seq) {
+    int all[1][4] = { { 0, 0, (int)dst->_width, (int)dst->_height } };
+    return rv_gpu_copy_same_place(src, dst, all, 1, seq);
 }
 
 /* onepass: 'dst' is the BGRA copy of the display surface 'src' */

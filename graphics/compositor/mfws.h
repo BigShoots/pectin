@@ -256,18 +256,38 @@ struct mfws_draw {
 
 #define MFWS_CPROG_OPS 6
 #define MFWS_CPROG_FLOATS (MFWS_CPROG_OPS * 7 * 4)
-/* The colour program that turns a finished desktop picture into HDR10. For an HDR display WindowServer draws in
- * BT.2020 with the sRGB curve, so only the curve changes. white: nits of 1.0 */
-static inline void mfws_hdr10_colors(struct mfws_surface *tex, float white, float params[MFWS_CPROG_FLOATS])
+/* The colour program that turns a finished desktop picture into what a display gets. For an HDR display WindowServer
+ * draws in BT.2020 with the sRGB curve, so only the curve changes. white: nits of 1.0 in HDR10, 0 for SDR.
+ * matrix: what macOS makes of the display's colours in linear light, by rows, or NULL. The target clamps to [0, 1]. */
+static inline void mfws_display_colors(struct mfws_surface *tex, float white, const float matrix[9],
+                                       float params[MFWS_CPROG_FLOATS])
 {
    static const float decode[5] = { 2.4f, 1.0f / 1.055f, 0.055f / 1.055f, 1.0f / 12.92f, 0.04045f };
+   /* 1.055 ^ 2.4 */
+   static const float encode[7] = { 1.0f / 2.4f, 1.13711902f, 0.0f, 12.92f, 0.0031308f, -0.055f, 0.0f };
    for (int i = 0; i < MFWS_CPROG_FLOATS; i++)
       params[i] = 0.0f;
    for (int i = 0; i < 5; i++)
       for (int c = 0; c < 3; c++)
          params[4 * i + c] = decode[i];
-   params[28] = white / 10000.0f;
-   tex->cprog = 5u | 16u << 5;
+   tex->cprog = 5u;
+   int step = 1;
+   if (matrix) {
+      for (int row = 0; row < 3; row++)
+         for (int c = 0; c < 3; c++)
+            params[28 + 4 * c + row] = matrix[3 * row + c];
+      tex->cprog |= 1u << 5;
+      step = 2;
+   }
+   if (white > 0.0f) {
+      params[28 * step] = white / 10000.0f;
+      tex->cprog |= 16u << (5 * step);
+   } else {
+      for (int i = 0; i < 7; i++)
+         for (int c = 0; c < 3; c++)
+            params[28 * step + 4 * i + c] = encode[i];
+      tex->cprog |= 6u << (5 * step);
+   }
    tex->cparams = params;
 }
 /* Can mfws run this colour program? The opcodes that read curves or cubes from textures are not done. */
@@ -298,6 +318,11 @@ int mfws_enabled(void);
  * pending GPU work has been flushed, so the caller can draw on the CPU.
  * 'conn' is the stand-in's io_connect_t to the V3D user client. */
 int mfws_draw(uint32_t conn, const struct mfws_draw *d);
+/* Draw as a job of its own, from a thread beside the one that draws the desktop. MFWS_OPEN: that one has a job open,
+ * which is left alone, and nothing has happened. Otherwise like mfws_draw, and the job is with the GPU. *seq: its
+ * number for mfws_wait_job, 0 if it is done. */
+enum { MFWS_OPEN = -1 };
+int mfws_draw_alone(uint32_t conn, const struct mfws_draw *d, uint64_t *seq);
 /* onepass: every display surface is also written to a BGRA8 scanout buffer of the same size. With the pair
  * known, mfws_onepass does that in the open batch, from the tile buffer, instead of a second job that reads the surface
  * back. An RGBA16F batch carries 'bgra' as a second render target and converts. A BGRA8 batch stores its tiles twice.

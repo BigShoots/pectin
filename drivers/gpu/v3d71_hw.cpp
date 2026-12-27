@@ -179,6 +179,7 @@ struct BoEntry {
     uintptr_t owner; /* opaque user-client id; kKernelOwner for driver-internal BOs */
     IOSurface *scanout_source;
     uint32_t scanout_pitch;
+    uint32_t scanout_tint;  /* display::tint::Displays, 0: colors as in the source */
     bool codec;             /* pinned by codec_pin */
 };
 
@@ -1384,7 +1385,7 @@ static bool any_screen_buffer(Match match) noexcept {
 }
 
 bool register_scanout_conversion(uint32_t surface_id, task_t task, uintptr_t owner,
-                                 uint32_t handle, uint32_t pitch) noexcept {
+                                 uint32_t handle, uint32_t pitch, uint32_t tint) noexcept {
     if (!g.online || !task || !owner || !surface_id || !handle || !pitch) return false;
     kpi_IOLockLock(g.lock);
     auto *bo = find_bo_locked(handle);
@@ -1402,12 +1403,20 @@ bool register_scanout_conversion(uint32_t surface_id, task_t task, uintptr_t own
                        pitch >= width * 4u && (pitch & 3u) == 0u && pitch / 4u <= 0xffffu &&
                        static_cast<uint64_t>(pitch) * height <= bo->size_bytes;
     if (valid) {
+        // The newest conversion of a surface replaces one in another buffer.
+        for (uint32_t i = 0; i < g.bo_active_end; ++i) {
+            auto &old = g.bos[i];
+            if (&old == bo || !old.used || old.owner != owner || old.scanout_source != surface) continue;
+            old.scanout_source = nullptr;
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
+        }
         if (bo->scanout_source != surface) {
             if (bo->scanout_source) kpi_OSObject_release(reinterpret_cast<const OSObject *>(bo->scanout_source));
             bo->scanout_source = surface;
             surface = nullptr;
         }
         bo->scanout_pitch = pitch;
+        bo->scanout_tint = tint;
     }
     if (surface) kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
     kpi_IOLockUnlock(g.lock);
@@ -1419,6 +1428,21 @@ bool register_scanout_conversion(uint32_t surface_id, task_t task, uintptr_t own
         }
     }
     return valid;
+}
+
+void drop_tinted_conversion(uint32_t surface_id, task_t task, uintptr_t owner) noexcept {
+    if (!g.online || !task || !owner || !surface_id) return;
+    kpi_IOLockLock(g.lock);
+    auto *root = get_surface_root_locked();
+    auto *surface = root ? kpi_IOSurfaceRoot_lookupSurface(root, surface_id, task) : nullptr;
+    if (surface) {
+        for (uint32_t i = 0; i < g.bo_active_end; ++i) {
+            auto &bo = g.bos[i];
+            if (bo.used && bo.owner == owner && bo.scanout_source == surface) bo.scanout_tint = 0u;
+        }
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
+    }
+    kpi_IOLockUnlock(g.lock);
 }
 
 bool missing_conversion(uint32_t surface_id, task_t task, uintptr_t owner, bool hdr,
@@ -1445,9 +1469,10 @@ bool missing_conversion(uint32_t surface_id, task_t task, uintptr_t owner, bool 
 display::CopyResult present_iosurface_on_scanout(uint32_t surface_id, task_t task, uintptr_t owner, uint32_t port,
                                  uint32_t buffer, uint64_t phys, uint32_t capacity,
                                  display::Raster output, bool hdr, display::Raster &layout,
-                                 display::CopyTiming &waits) noexcept {
+                                 uint32_t &tint, display::CopyTiming &waits) noexcept {
     using display::CopyResult;
     waits = {};
+    tint = 0u;
     // All destination arguments come from the in-kernel display's acquired buffer.
     if (!g.online || !task || port >= 2u || buffer >= 2u ||
         !output.width || output.width > 4096u || !output.height || output.height > 2160u ||
@@ -1484,14 +1509,21 @@ display::CopyResult present_iosurface_on_scanout(uint32_t surface_id, task_t tas
     const auto bytes = pitch * height;
     layout = raster.scaled(output) ? raster : display::Raster{};
     uint32_t src_pitch = kpi_IOSurface_getBytesPerRow(surf);
-    const bool converted = hdr || needs_conversion(format);
+    // A tinted BGRA picture has a conversion as well. One that was drawn before the matrix changed has none and is
+    // shown as it is: the driver draws it again.
+    BoEntry *src = find_conversion(g.bos, g.bo_active_end, surf, owner, width, height);
+    const bool converted = hdr || needs_conversion(format) || (src && src->scanout_tint);
     const bool direct = !converted && format == kScanoutBgra && src_pitch >= width * 4u &&
                         (src_pitch & 3u) == 0u && src_pitch / 4u <= 0xffffu;
-    BoEntry *src = nullptr;
     if (converted) {
-        src = find_conversion(g.bos, g.bo_active_end, surf, owner, width, height);
-        if (src) src_pitch = src->scanout_pitch;
-    } else if (direct) {
+        if (src) {
+            src_pitch = src->scanout_pitch;
+            tint = src->scanout_tint;
+        }
+    } else {
+        src = nullptr;
+    }
+    if (direct) {
         for (uint32_t i = 0; i < g.bo_active_end; ++i) {
             if (g.bos[i].used && g.bos[i].iosurf == surf) {
                 src = &g.bos[i];

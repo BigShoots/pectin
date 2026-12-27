@@ -8,6 +8,7 @@
 #include "../../drivers/gpu/jobs.h"
 
 int mfws_init_backend(const struct mf_backend_ops *ops, void *backend, const char *log_path, const char *cache_dir);
+int mfws_wait_job(uint64_t seq, uint32_t *fault);
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 enum { W = 1280, H = 720, MAX_BOS = 2048, MAX_JOBS = 512 };
@@ -500,6 +501,31 @@ main(void)
    CHECK(jobs[at - 2].st.stores == 2 && jobs[at - 2].st.store_addr[1] == scan.va && jobs[at - 1].st.stores == 1);
    mfws_onepass_forget(scan.handle);
 
+   /* another thread's picture never touches the compositor's job, nor joins it */
+   uint64_t seq = 1;
+   struct mfws_vertex whole[4];
+   memset(whole, 0, sizeof(whole));
+   for (int i = 0; i < 4; i++) {
+      whole[i].x = whole[i].u0 = i & 1 ? W : 0;
+      whole[i].y = whole[i].v0 = i & 2 ? H : 0;
+      whole[i].r = whole[i].g = whole[i].b = whole[i].a = 1;
+   }
+   const struct mfws_draw alone = { .dst = scan, .op = MFWS_OP_COPY_CLAMP, .in = { MFWS_IN_TEX }, .tex = { B }, .write_mask = 15,
+      .copy_edge = 1, .copy_rc = { 0, 0, W - 1, H - 1 }, .clip_x1 = W, .clip_y1 = H, .verts = whole, .count = 4, .strip = 1 };
+   rect(&A);
+   CHECK(mfws_draw_alone(1, &alone, &seq) == MFWS_OPEN && !seq && njobs == at);
+   rect(&A);
+   mfws_flush();
+   expect(&at, &A, 2);
+   settled(at);
+   CHECK(mfws_draw_alone(1, &alone, &seq) == 1 && seq == last && njobs == at + 1);   /* sent before it returns */
+   expect(&at, &scan, 1);
+   CHECK(mfws_wait_job(seq, NULL));
+   rect(&A);
+   mfws_flush();
+   expect(&at, &A, 1);
+   settled(at);
+
    /* a waiting pass samples a texture copy; refilling it comes after that pass */
    struct mf_bo *src = mf_bo_create(&g_dev, 256 * 64, "texture"), *dst = mf_bo_create(&g_dev, 65536, "copy");
    CHECK(src && dst);
@@ -537,6 +563,6 @@ main(void)
    mfws_flush();
    CHECK(mfrp_finish(&ticket));
    settled(++at);
-   printf("PASS shared jobs: order, waits, small images on the side, repeated pictures, full jobs, display copy, texture copies and failures (%u jobs)\n", njobs);
+   printf("PASS shared jobs: order, waits, small images on the side, pictures of another thread, repeated pictures, full jobs, display copy, texture copies and failures (%u jobs)\n", njobs);
    return 0;
 }

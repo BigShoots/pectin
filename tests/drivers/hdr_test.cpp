@@ -18,11 +18,61 @@ double light(unsigned code) {
     const double v = code / 255.0;
     return v > 0.04045 ? pow((v + 0.055) / 1.055, 2.4) : v / 12.92;
 }
+double encode(double v) { return 255 * (v > 0.0031308 ? 1.055 * pow(v, 1 / 2.4) - 0.055 : 12.92 * v); }
 bool near(double a, double b, double by) { return fabs(a - b) <= by; }
+double clamp(double v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+// What macOS 26 sends for Night Shift at 2700 K.
+constexpr double warm[3][3] = {{0.6756, 0.2876, 0.0368}, {-0.0138, 0.4278, 0.0033}, {-0.0178, -0.0574, 0.1696}};
+
+void tint_request() {
+    using namespace tint;
+    Matrix out = Matrix::identity();
+    int64_t sent[9]{};
+    assert(read(9, sent, sizeof(sent), out) == Request::zero && out == Matrix::identity());
+    for (unsigned i = 0; i < 9; ++i) sent[i] = static_cast<int64_t>(warm[i / 3][i % 3] * 4294967296.0);
+    for (uint32_t bytes : {0u, 36u, 71u, 73u, 144u}) assert(read(9, sent, bytes, out) == Request::bad);
+    assert(read(8, sent, sizeof(sent), out) == Request::bad && read(9, nullptr, sizeof(sent), out) == Request::bad);
+    assert(out == Matrix::identity());
+    assert(read(9, sent, sizeof(sent), out) == Request::set && !memcmp(out.m, sent, sizeof(sent)) && out.m[3] < 0);
+    for (int64_t far : {INT64_MAX, INT64_MIN, Matrix::largest + 1, -Matrix::largest - 1}) {
+        int64_t bad[9]{far};
+        assert(read(9, bad, sizeof(bad), out) == Request::bad && !memcmp(out.m, sent, sizeof(sent)));
+    }
+    const Matrix one = Matrix::identity();
+    assert(read(9, one.m, sizeof(one.m), out) == Request::set && out == one && !Light(out).on);
+}
+
+void tinted_pointer() {
+    tint::Matrix m;
+    for (unsigned i = 0; i < 9; ++i) m.m[i] = static_cast<int64_t>(warm[i / 3][i % 3] * 4294967296.0);
+    const tint::Light tint(m);
+    uint32_t white[3] = {65535, 65535, 65535};
+    tint.apply(white);
+    const double expected[3] = {1, 0.4173, 0.0944};
+    for (unsigned i = 0; i < 3; ++i) assert(near(white[i] / 65535.0, expected[i], 0.0002));
+
+    for (unsigned r = 0; r < 256; r += 15) for (unsigned g = 0; g < 256; g += 15) for (unsigned b = 0; b < 256; b += 15) {
+        const uint32_t pixel = 0x80000000u | r << 16 | g << 8 | b;
+        assert(hdr::sdr_pointer(pixel, {}) == pixel && hdr::pointer(pixel, 200, {}) == hdr::pointer(pixel, 200));
+        const uint32_t out = hdr::sdr_pointer(pixel, tint);
+        assert(out >> 24 == 0x80);
+        const double in[3] = {light(r), light(g), light(b)};
+        for (unsigned i = 0; i < 3; ++i) {
+            const double want = clamp(warm[i][0] * in[0] + warm[i][1] * in[1] + warm[i][2] * in[2]);
+            assert(near(out >> (16 - 8 * i) & 255, encode(want), 0.8));
+        }
+    }
+    // An HDR display has the matrix in its own primaries. White is the same in both.
+    const uint32_t out = hdr::pointer(0xffffffff, 200, tint);
+    for (unsigned i = 0; i < 3; ++i) assert(near(out >> (16 - 8 * i) & 255, pq(expected[i] * 200), 1.5));
+}
 
 } // namespace
 
 int main() {
+    tint_request();
+    tinted_pointer();
     // A 1440p HDR monitor: HDMI block with 30 and 36 bits, HDR metadata, BT.2020.
     uint8_t cta[128] = {2, 3, 0, 0x70, 0x67, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x38, 0x44,
                         0xe3, 0x05, 0xc0, 0x00, 0xe6, 0x06, 0x05, 0x01, 0x62, 0x62, 0x00};
@@ -81,4 +131,8 @@ int main() {
     assert(shown == 0xffffffff);
     one.upload(&shown, 200);
     assert(shown == hdr::pointer(pixel, 200) && shown != 0xffffffff);
+    tint::Matrix half = tint::Matrix::identity();
+    half.m[8] /= 2;
+    one.upload(&shown, 0, tint::Light(half));
+    assert(shown == 0xffffffbc);
 }

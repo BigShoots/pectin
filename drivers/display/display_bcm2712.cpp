@@ -155,6 +155,9 @@ struct DisplayState {
     uint64_t direct_time = 0ULL;
     uint64_t direct_flips = 0ULL;
     uint64_t direct_skips = 0ULL;
+    uint32_t direct_tint = 0u;     /* the matrix it is drawn with */
+    tint::Again again{};
+    tint::Light pointer_tint{};    /* fb_lock */
     IOLock *present_lock = nullptr;
 };
 
@@ -166,6 +169,7 @@ DisplayState g_secondary;
 IOLock *g_swaps_lock = nullptr;
 AwaitedSwaps g_awaited{};
 SurfaceDisplays g_surface_displays{};
+tint::Displays g_tints{};   /* g_swaps_lock, which tint_wait() sleeps on */
 IOLock *g_dual_lock = nullptr;
 uintptr_t g_dual_owner = 0;
 task_t g_dual_task = nullptr;
@@ -368,7 +372,8 @@ inline uint32_t hvs_dl_reg(uint32_t ch) noexcept {
 
 [[gnu::noinline]] void upload_pointer(DisplayState &d) noexcept {
     d.pointer.upload(d.cursor_memory.as<volatile uint32_t>() +
-                     d.cursor_storage.current * cursor::bank_bytes / sizeof(uint32_t), d.fb.hdr_white);
+                     d.cursor_storage.current * cursor::bank_bytes / sizeof(uint32_t), d.fb.hdr_white,
+                     d.pointer_tint);
 }
 
 void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
@@ -968,6 +973,32 @@ void set_hdr_white(DisplayState &d, uint64_t scale) noexcept {
     kpi_IOLockUnlock(d.fb_lock);
 }
 
+/* The caller holds g_swaps_lock. */
+void tints_changed_locked() noexcept { kpi_IOLockWakeup(g_swaps_lock, &g_tints, false); }
+
+/* The desktop and the pointer are converted with this matrix. The hardware has none that works on linear light. */
+void set_tint(DisplayState &d, const tint::Matrix &matrix) noexcept {
+    if (!g_swaps_lock || !d.fb_lock) return;
+    kpi_IOLockLock(g_swaps_lock);
+    const bool changed = g_tints.set(d.secondary ? 1u : 0u, matrix, now_usec());
+    if (changed) tints_changed_locked();
+    kpi_IOLockUnlock(g_swaps_lock);
+    if (!changed) return;
+    kpi_IOLockLock(d.fb_lock);
+    d.pointer_tint = tint::Light(matrix);
+    commit_planes_locked(d, true);
+    kpi_IOLockUnlock(d.fb_lock);
+}
+
+/* This surface is on the screen now, converted with that matrix. 0: nothing is. */
+void tint_shown(const DisplayState &d, uint32_t sid, uint32_t id) noexcept {
+    if (!g_swaps_lock) return;
+    kpi_IOLockLock(g_swaps_lock);
+    g_tints.show(d.secondary ? 1u : 0u, sid, id, now_usec());
+    tints_changed_locked();
+    kpi_IOLockUnlock(g_swaps_lock);
+}
+
 bool parse_boot_res_arg(uint32_t &out_w, uint32_t &out_h) noexcept {
     char buf[32]{};
     if (!kpi_PE_parse_boot_argn("pi5_res", buf, static_cast<int>(sizeof(buf) - 1u))) return false;
@@ -1242,6 +1273,7 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &requested,
     d.direct_state = 0u;
     d.conversions.invalid = true;
     d.direct_shown = 0u;
+    tint_shown(d, 0u, 0u);
 
     if (d.cursor_memory.valid()) {
         load_filter(d); // the first output after a start without a monitor
@@ -1674,6 +1706,11 @@ bool set_display_blank(DisplayState &d, bool blank) noexcept {
             hvs_blanked = true;
         }
         kpi_IOLockUnlock(d.fb_lock);
+    }
+    if (!blank && g_swaps_lock) {   // the matrix may have changed while it was off
+        kpi_IOLockLock(g_swaps_lock);
+        tints_changed_locked();
+        kpi_IOLockUnlock(g_swaps_lock);
     }
     const bool mbox_ok = dual_displays_published()
         ? mbox::blank_screen_on_display(d.firmware_index, blank)
@@ -2211,6 +2248,21 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             }
             break;
         }
+        case 55u: {  /* SetMatrix(place), nine 32.32 numbers */
+            tint::Matrix matrix;
+            const auto request = args->scalarInput && args->scalarInputCount == 1u
+                ? tint::read(args->scalarInput[0], args->structureInput, args->structureInputSize, matrix)
+                : tint::Request::bad;
+            ret = request == tint::Request::bad ? kIOReturnBadArgument : kIOReturnSuccess;
+            if (request == tint::Request::set) {
+                set_tint(d, matrix);
+            } else if (request == tint::Request::zero) {
+                static bool noted = false;
+                if (!__atomic_exchange_n(&noted, true, __ATOMIC_RELAXED))
+                    klog("[pectin:display] color matrix of zeros ignored\n");
+            }
+            break;
+        }
         case 13u:  /* EnableStats */
         case 20u:  /* SwapSignal */
         case 22u:  /* SetDisplayDevice */
@@ -2220,7 +2272,6 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
         case 43u:  /* SetRenderingAngle */
         case 44u:  /* SetOverscanSafeRegion */
         case 50u:  /* SetBrightnessCorrection */
-        case 55u:  /* SetMatrix */
         case 66u:  /* SPLCSetBrightness */
         case 69u:  /* SwapSetColorMatrix */
         case 73u:  /* SetTagMask */
@@ -3450,6 +3501,7 @@ void direct_show_locked(DisplayState &d, bool good) noexcept {
     if (!good) d.conversions.failed();
     if (good && current && owner && scanout_flip_for_display(d, owner, d.direct_index, nullptr, d.direct_layout) == ScanoutResult::kOk) {
         d.direct_shown = d.direct_sid;
+        tint_shown(d, d.direct_sid, d.direct_tint);
         if (++d.direct_flips <= 3u || (d.direct_flips % 36000u) == 0u) {
             klog("[pectin:direct] flip #%llu surface=%u buffer=%u, left out %llu\n",
                  static_cast<unsigned long long>(d.direct_flips), d.direct_sid, d.direct_index,
@@ -3472,7 +3524,16 @@ void direct_settle_locked(DisplayState &d) noexcept {
     if (d.direct_state == 3u && d.direct_seq == seq) direct_show_locked(d, done && st.outcome == v3d::JobOutcome::Succeeded);
 }
 
-IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid) noexcept {
+/* May the picture on the screen be drawn again, or does macOS have a newer one? The caller holds present_lock. */
+bool may_draw_again_locked(const DisplayState &d, uint32_t sid) noexcept {
+    const uint32_t display = d.secondary ? 1u : 0u;
+    kpi_IOLockLock(g_swaps_lock);
+    const bool shown = g_tints.stale(display) && g_tints.display[display].surface == sid && !g_awaited.drawing(sid);
+    kpi_IOLockUnlock(g_swaps_lock);
+    return shown && tint::free(d.direct_state, now_usec() - d.direct_time);
+}
+
+IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid, bool again = false) noexcept {
     const auto owner = __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE);
     if (!owner || !d.present_lock || !__atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
@@ -3494,6 +3555,19 @@ IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid) noexcept {
         __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) != task) {
         kpi_IOLockUnlock(d.present_lock);
         return ret;
+    }
+    if (again) {
+        if (!may_draw_again_locked(d, sid)) {
+            kpi_IOLockUnlock(d.present_lock);
+            return kIOReturnBusy;
+        }
+        d.direct_shown = 0u;
+    } else if (d.again.waits(d.direct_state, now_usec() - d.direct_time)) {
+        // The old picture is being drawn into the back buffer once more. Swap as soon as that is over. Its shader may
+        // have to be compiled, so this can take longer than a picture of macOS is held.
+        d.again.swap(sid, d.direct_sid);
+        kpi_IOLockUnlock(d.present_lock);
+        return kIOReturnSuccess;
     }
 
     // A copy may be needed even before the first direct flip. Preserve
@@ -3555,8 +3629,9 @@ IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid) noexcept {
                             ? static_cast<uint32_t>(allocation.size_bytes) : back.size;
         const Raster output{d.fb.width, d.fb.height, d.fb.stride};
         Raster layout{};
+        uint32_t tint = 0u;
         const auto blit = v3d::present_iosurface_on_scanout(sid, task, owner, d.port, back.index,
-                                                          back.phys, capacity, output, d.fb.hdr_white, layout, waits);
+                                                          back.phys, capacity, output, d.fb.hdr_white, layout, tint, waits);
         const bool rejected = blit != CopyResult::Done && blit != CopyResult::Fault;
         if (rejected) d.conversions.stats.rejection.record(blit, locked - begin, acquired - acquiring,
                                                          waits, now_usec() - copying);
@@ -3566,6 +3641,7 @@ IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid) noexcept {
             if (flip == ScanoutResult::kOk) {
                 ret = kIOReturnSuccess;
                 d.direct_shown = 0u;
+                tint_shown(d, sid, tint);
                 if (d.scan_stats.armed <= 3u) {
                     klog("[pectin:dual-hdmi] HDMI%u display-id=%u surface=%u flipped buffer=%u pa=0x%llx\n",
                          d.port, d.mfb_display_id, sid, back.index,
@@ -3741,6 +3817,58 @@ void direct_forget(DisplayState &d, uint32_t sid) noexcept {
 
 } // namespace
 
+int32_t tint_wait(task_t task, uintptr_t owner, const uint32_t (&given_up)[2], uint32_t &display, uint32_t &sid,
+                  uint32_t &change) noexcept {
+    // macOS locks a connection during each call. On the one that draws, this sleep would block every new mapping.
+    if (owns_dual_presentation(owner) || !g_swaps_lock) return kIOReturnUnsupported;
+    const DisplayState *const displays[2] = {&g_primary, &g_secondary};
+    kpi_IOLockLock(g_swaps_lock);
+    const auto result = tint::wait(g_tints, given_up, display,
+        [=] { return owns_dual_presentation(task, __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE)); },
+        [&](uint32_t i) { return connected(*displays[i]) && !__atomic_load_n(&displays[i]->blanked, __ATOMIC_RELAXED); },
+        [&](uint32_t i) {
+            const auto &d = *displays[i];
+            return g_awaited.drawing(g_tints.display[i].surface) ||
+                   !tint::free(__atomic_load_n(&d.direct_state, __ATOMIC_RELAXED),
+                               now_usec() - __atomic_load_n(&d.direct_time, __ATOMIC_RELAXED));
+        },
+        now_usec,
+        [](bool soon) {
+            constexpr uint32_t abort_safe = 2u;   // THREAD_ABORTSAFE: a killed WindowServer leaves
+            if (!soon) return kpi_IOLockSleep(g_swaps_lock, &g_tints, abort_safe) == kThreadAwakened;
+            uint64_t now = 0, delta = 0;
+            kpi_clock_get_uptime(&now);
+            kpi_nanoseconds_to_absolutetime(4000000ull, &delta);
+            const int woken = kpi_IOLockSleepDeadline(g_swaps_lock, &g_tints, now + delta, abort_safe);
+            return woken == kThreadAwakened || woken == kThreadTimedOut;
+        });
+    if (result == tint::Wait::found) {
+        sid = g_tints.display[display].surface;
+        change = g_tints.display[display].change;
+    }
+    kpi_IOLockUnlock(g_swaps_lock);
+    return result == tint::Wait::found ? kIOReturnSuccess
+         : result == tint::Wait::closed ? kIOReturnNotOpen : kIOReturnAborted;
+}
+
+uint32_t tint_of(uint32_t display, tint::Matrix &matrix, uint32_t &hdr_white) noexcept {
+    const auto &d = display ? g_secondary : g_primary;
+    hdr_white = d.fb.hdr_white;
+    matrix = tint::Matrix::identity();
+    if (!g_swaps_lock) return 0u;
+    kpi_IOLockLock(g_swaps_lock);
+    const auto &wanted = g_tints.display[display ? 1u : 0u];
+    matrix = wanted.matrix;
+    const uint32_t id = wanted.id;
+    kpi_IOLockUnlock(g_swaps_lock);
+    return id;
+}
+
+int32_t show_again(task_t task, uintptr_t owner, uint32_t display, uint32_t sid) noexcept {
+    if (display > 1u || !sid || !owns_dual_presentation(task, owner)) return kIOReturnUnsupported;
+    return present_surface(display ? g_secondary : g_primary, task, sid, true);
+}
+
 uint32_t direct_display(task_t task, uintptr_t owner, uint32_t sid) noexcept {
     constexpr uint32_t none = 2u;
     if (!sid || !owns_dual_presentation(task, owner) || !g_swaps_lock) return none;
@@ -3759,22 +3887,22 @@ uint32_t direct_display(task_t task, uintptr_t owner, uint32_t sid) noexcept {
  * A picture of another size goes there with its own row layout, and the HVS scales it.
  * kUnavailable / kBusy: the driver uses the copying way for this frame. */
 ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t display, uint32_t sid, uint32_t width,
-                             uint32_t height, uint32_t pitch, ScanoutBuffer &out, bool &lost) noexcept {
+                             uint32_t height, uint32_t pitch, ScanoutBuffer &out, bool &lost, bool again) noexcept {
     lost = false;
     if (display > 1u || !sid || !owns_dual_presentation(task, owner)) return ScanoutResult::kUnavailable;
     auto &d = display ? g_secondary : g_primary;
     auto &other = display ? g_primary : g_secondary;
     if (!d.present_lock || !connected(d)) return ScanoutResult::kUnavailable;
     // The surface may have been on the other display until now.
-    if (__atomic_load_n(&other.direct_sid, __ATOMIC_RELAXED) == sid ||
-        __atomic_load_n(&other.direct_shown, __ATOMIC_RELAXED) == sid) direct_forget(other, sid);
+    if (!again && (__atomic_load_n(&other.direct_sid, __ATOMIC_RELAXED) == sid ||
+                   __atomic_load_n(&other.direct_shown, __ATOMIC_RELAXED) == sid)) direct_forget(other, sid);
     kpi_IOLockLock(d.present_lock);
     direct_settle_locked(d);
     ScanoutResult r = ScanoutResult::kUnavailable;
     const bool held = direct_held_locked(d);
     const Raster output{d.fb.width, d.fb.height, d.fb.stride};
     const Raster layout = Raster::for_direct(width, height, output);
-    if (held && d.direct_sid != sid) {
+    if ((held && d.direct_sid != sid) || (again && !may_draw_again_locked(d, sid))) {
         r = ScanoutResult::kBusy;   /* a finished picture still waits for its swap */
     } else if (!d.present_failed && layout.width && layout.pitch == pitch) {
         const uint32_t gen = d.fb_phys_gen;
@@ -3791,7 +3919,8 @@ ScanoutResult direct_acquire(task_t task, uintptr_t owner, uint32_t display, uin
             d.direct_seq = 0ULL;
             d.direct_time = now_usec();
             lost = d.conversions.acquire();
-            out.hdr_white = d.fb.hdr_white;
+            d.direct_tint = out.tint = tint_of(display, out.matrix, out.hdr_white);
+            d.again.begin(again);
         }
     }
     kpi_IOLockUnlock(d.present_lock);
@@ -3838,24 +3967,37 @@ bool awaited_close(task_t task, uintptr_t owner, uint32_t sid, uint32_t ticket, 
 }
 
 void direct_forget(uint32_t sid) noexcept {
+    if (g_swaps_lock) {
+        kpi_IOLockLock(g_swaps_lock);
+        g_tints.drawn(sid);
+        kpi_IOLockUnlock(g_swaps_lock);
+    }
     direct_forget(g_primary, sid);
     direct_forget(g_secondary, sid);
 }
 
-bool direct_finish(task_t task, uintptr_t owner, uint32_t display, uint32_t sid, uint32_t index, bool drawn,
+bool direct_finish(task_t task, uintptr_t owner, uint32_t display, uint32_t sid, uint32_t index, DirectDraw draw,
                    uint64_t seqno) noexcept {
     if (display > 1u) return false;
     auto &d = display ? g_secondary : g_primary;
     if (!owns_dual_presentation(task, owner) || !d.present_lock) return false;
     kpi_IOLockLock(d.present_lock);
     const bool ok = d.direct_state == 1u && d.direct_sid == sid && d.direct_index == index;
-    if (!ok || !drawn) d.conversions.failed();
+    const bool drawn = draw == DirectDraw::drawn;
+    d.conversions.finish(ok, draw);
     if (ok) {
         d.direct_state = drawn ? 2u : 0u;
         __atomic_store_n(&d.direct_seq, drawn ? seqno : 0ULL, __ATOMIC_SEQ_CST);
         d.direct_time = now_usec();
+        if (drawn && d.again.drawing) {   // no swap comes for it
+            const int job = direct_job_locked(d);
+            if (job == 0) d.direct_state = 3u;
+            else direct_show_locked(d, job > 0);
+        }
     }
+    const uint32_t swapped = d.again.end();
     kpi_IOLockUnlock(d.present_lock);
+    if (swapped) (void)present_surface(d, task, swapped);
     return ok;
 }
 
@@ -3889,6 +4031,8 @@ void release_dual_presentation(uintptr_t owner) noexcept {
             kpi_IOLockLock(g_swaps_lock);
             g_awaited = {};
             g_surface_displays = {};
+            for (auto &shown : g_tints.display) shown.surface = 0u;
+            tints_changed_locked();
             kpi_IOLockUnlock(g_swaps_lock);
         }
         DisplayState *displays[2] = {&g_primary, &g_secondary};

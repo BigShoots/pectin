@@ -1503,7 +1503,7 @@ hdr10_display(uint32_t conn, int hardware)
       d.dst.fmt = MFWS_FMT_BGR10A2;
       if (pass != 1) d.tex[0].fmt = MFWS_FMT_RGBA16F_RAW;
       float params[MFWS_CPROG_FLOATS];
-      mfws_hdr10_colors(&d.tex[0], white, params);
+      mfws_display_colors(&d.tex[0], white, NULL, params);
       static const float black[4] = { 0, 0, 0, 1 }, one[4] = { 1, 1, 1, 1 };
       if (!pass && !mfws_clear(conn, &d.dst, black)) return 2;
       struct mfws_vertex v[4];
@@ -1532,6 +1532,96 @@ hdr10_display(uint32_t conn, int hardware)
    mf_bo_destroy(&g_dev, bgra);
    mf_bo_destroy(&g_dev, dst);
    if (!bad) puts("PASS desktop picture for an HDR display");
+   return bad != 0;
+}
+
+/* Night Shift: the desktop with a color matrix in linear light, for an SDR and an HDR display. Without a Pi the
+ * program that the shader gets is run by the reference below, on it the pixels are compared too. */
+static double srgb_light(double v) { return v > 0.04045 ? pow((v + 0.055) / 1.055, 2.4) : v / 12.92; }
+static double srgb_code(double v) { return v > 0.0031308 ? 1.055 * pow(v, 1 / 2.4) - 0.055 : 12.92 * v; }
+
+static void
+run_colors(uint32_t program, const float *params, double c[3])
+{
+   for (; program; program >>= 5, params += 28) {
+      const float (*p)[4] = (const float (*)[4])params;
+      double out[3];
+      for (int i = 0; i < 3; ++i) {
+         const double m = fabs(c[i]);
+         double v = 0;
+         switch (program & 31) {
+         case 1: v = p[0][i] * c[0] + p[1][i] * c[1] + p[2][i] * c[2] + p[3][i]; break;
+         case 5: v = copysign(m > p[4][i] ? pow(p[1][i] * m + p[2][i], p[0][i]) : p[3][i] * m, c[i]); break;
+         case 6: v = copysign(m < p[4][i] ? p[3][i] * m + p[6][i] : pow(p[1][i] * m + p[2][i], p[0][i]) + p[5][i], c[i]); break;
+         case 16: {
+            const double y = pow(fmax(c[i], 0) * p[0][0], 0.1593017578125);
+            v = pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375);
+            break;
+         }
+         }
+         out[i] = v;
+      }
+      memcpy(c, out, sizeof(out));
+   }
+   for (int i = 0; i < 3; ++i) c[i] = fmin(fmax(c[i], 0), 1);
+}
+
+static int
+tinted_display(uint32_t conn, int hardware)
+{
+   enum { n = 64 };
+   static const float warm[9] = { 0.6756f, 0.2876f, 0.0368f, -0.0138f, 0.4278f, 0.0033f, -0.0178f, -0.0574f, 0.1696f };
+   struct mf_bo *src = mf_bo_create(&g_dev, n * n * 4, "desktop"), *dst = mf_bo_create(&g_dev, n * n * 4, "tinted");
+   if (!src || !dst) return 2;
+   uint32_t *in = src->map;
+   for (int i = 0; i < n * n; ++i) {
+      const uint32_t r = (uint32_t)(i & 15) * 17, g = (uint32_t)(i >> 4 & 15) * 17, b = (uint32_t)(i >> 8 & 15) * 17;
+      in[i] = 255u << 24 | r << 16 | g << 8 | b;
+   }
+   if (hardware && !g_dev.ops->bo_sync(g_dev.backend, src)) return 2;
+   int bad = 0;
+   for (int hdr = 0; hdr < 2; ++hdr) {
+      const float white = hdr ? 203 : 0;
+      const double top = hdr ? 1023 : 255;
+      struct mfws_draw d = { .dst = surf(dst, n, n, n * 4, 4), .op = MFWS_OP_COPY_CLAMP, .in = { MFWS_IN_TEX },
+         .tex = { surf(src, n, n, n * 4, 4) }, .blend = MFWS_BLEND_NONE, .write_mask = 15, .copy_edge = 1,
+         .copy_rc = { 0, 0, n - 1, n - 1 }, .clip_x1 = n, .clip_y1 = n };
+      if (hdr) d.dst.fmt = MFWS_FMT_BGR10A2;
+      float params[MFWS_CPROG_FLOATS];
+      mfws_display_colors(&d.tex[0], white, warm, params);
+      static const float one[4] = { 1, 1, 1, 1 };
+      struct mfws_vertex v[4];
+      rect(v, 0, 0, n, n, 0, 0, n, n, one);
+      d.verts = v; d.count = 4; d.strip = 1;
+      if (!mfws_draw(conn, &d)) return 2;
+      mfws_flush();
+      double worst = 0, shader = 0;
+      for (int i = 0; i < n * n; ++i) {
+         double run[3], linear[3];
+         for (int c = 0; c < 3; ++c) linear[c] = srgb_light(run[c] = (in[i] >> (16 - 8 * c) & 255) / 255.0);
+         run_colors(d.tex[0].cprog, params, run);
+         for (int c = 0; c < 3; ++c) {
+            const double light = fmin(fmax(warm[3 * c] * linear[0] + warm[3 * c + 1] * linear[1] + warm[3 * c + 2] * linear[2], 0), 1);
+            const double want = hdr ? hdr10_code(srgb_code(light), white) : 255 * srgb_code(light);
+            worst = fmax(worst, fabs(run[c] * top - want));
+            if (hardware) shader = fmax(shader, fabs((((uint32_t *)dst->map)[i] >> (hdr ? 20 - 10 * c : 16 - 8 * c) & (uint32_t)top) - want));
+         }
+      }
+      printf("tint %s: program at most %.3f of %.0f off", hdr ? "HDR10" : "SDR", worst, top);
+      if (hardware) printf(", pixels %.2f", shader);
+      puts("");
+      bad += worst > 0.1 || shader > (hdr ? 2 : 1);
+   }
+   double full[3] = { 1, 1, 1 };
+   float params[MFWS_CPROG_FLOATS];
+   struct mfws_surface t = { 0 };
+   mfws_display_colors(&t, 0, warm, params);
+   run_colors(t.cprog, params, full);
+   static const double expected[3] = { 1, 0.678, 0.340 };
+   for (int c = 0; c < 3; ++c) bad += fabs(full[c] - expected[c]) > 0.002;
+   mf_bo_destroy(&g_dev, src);
+   mf_bo_destroy(&g_dev, dst);
+   puts(bad ? "FAIL tinted desktop picture" : "PASS tinted desktop picture");
    return bad != 0;
 }
 
@@ -1718,8 +1808,8 @@ main(int argc, char **argv)
    if (hw && argc > 2 && !strcmp(argv[2], "--coverage")) return coverage_test(conn, 1);
    if (hw && argc > 2 && !strcmp(argv[2], "--short")) return short_draws(conn, 1);
    if (hw && argc > 2 && !strcmp(argv[2], "--gradient")) return gradient_program(conn, 1);
-   if (hw && argc > 2 && !strcmp(argv[2], "--hdr")) return hdr_window(conn, 1) || ten_bit_image(conn, 1) || hdr10_display(conn, 1);
-   if (!hw && (coverage_test(conn, 0) || gradient_program(conn, 0) || hdr_window(conn, 0) || ten_bit_image(conn, 0) || hdr10_display(conn, 0))) return 1;
+   if (hw && argc > 2 && !strcmp(argv[2], "--hdr")) return hdr_window(conn, 1) || ten_bit_image(conn, 1) || hdr10_display(conn, 1) || tinted_display(conn, 1);
+   if (!hw && (coverage_test(conn, 0) || gradient_program(conn, 0) || hdr_window(conn, 0) || ten_bit_image(conn, 0) || hdr10_display(conn, 0) || tinted_display(conn, 0))) return 1;
    struct mf_bo *target = mf_bo_create(&g_dev, W * 4 * H, "target");
    struct mf_bo *tex = mf_bo_create(&g_dev, TW * 4 * TH, "tex");
    struct mf_bo *mask = mf_bo_create(&g_dev, TW * TH, "mask");
@@ -3481,7 +3571,7 @@ main(int argc, char **argv)
    }
    if (!hw) {
       printf("offline: %u CL submit(s) encoded\n", off.cl_count);
-      if (off.cl_count < 20 || off.cl_count > 38) {
+      if (off.cl_count < 20 || off.cl_count > 40) {
          printf("FAIL expected batched jobs across Wave 1-6 targets\n");
          g_fail++;
       }

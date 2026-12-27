@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "avi_image.hpp"
+#include "tint.hpp"
 
 // HDR10: 10 bits per color, the PQ curve and BT.2020 primaries.
 namespace pectin::display::hdr {
@@ -124,15 +125,36 @@ constexpr uint32_t pq(uint32_t light) noexcept {
 
 // An sRGB pixel with straight alpha, as PQ codes at this many nits for white. The display blends
 // PQ codes, so alpha changes too: black lets as much of a white desktop through as in SDR.
-constexpr uint32_t pointer(uint32_t bgra, uint32_t white) noexcept {
+constexpr uint32_t pointer(uint32_t bgra, uint32_t white, const tint::Light &tint = {}) noexcept {
     constexpr uint32_t bt2020[3][3] = {{41115, 21580, 2841}, {4529, 60261, 746}, {1074, 5768, 58694}};
     const uint32_t from[3] = {detail::curves.light[bgra >> 16 & 255], detail::curves.light[bgra >> 8 & 255],
                               detail::curves.light[bgra & 255]};
     const uint32_t through = detail::pq(detail::curves.light[255 - (bgra >> 24)] * white);
     uint32_t out = 255 - through * 255 / detail::pq(65535u * white);
-    for (const auto &row : bt2020) {
-        const uint64_t light = uint64_t{from[0]} * row[0] + uint64_t{from[1]} * row[1] + uint64_t{from[2]} * row[2];
-        out = out << 8 | detail::pq(static_cast<uint32_t>(light >> 16) * white);
+    uint32_t light[3]{};
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto &row = bt2020[i];
+        light[i] = static_cast<uint32_t>((uint64_t{from[0]} * row[0] + uint64_t{from[1]} * row[1] +
+                                          uint64_t{from[2]} * row[2]) >> 16);
+    }
+    tint.apply(light);   // like the desktop, in the display's own primaries
+    for (uint32_t part : light) out = out << 8 | detail::pq(part * white);
+    return out;
+}
+
+// The same pixel for an SDR display.
+constexpr uint32_t sdr_pointer(uint32_t bgra, const tint::Light &tint) noexcept {
+    if (!tint.on) return bgra;
+    uint32_t light[3] = {detail::curves.light[bgra >> 16 & 255], detail::curves.light[bgra >> 8 & 255],
+                         detail::curves.light[bgra & 255]};
+    tint.apply(light);
+    uint32_t out = bgra >> 24;
+    for (uint32_t part : light) {
+        unsigned code = 0;   // the nearest sRGB code
+        for (unsigned step = 128; step; step /= 2)
+            if (detail::curves.light[code + step] <= part) code += step;
+        if (code < 255 && detail::curves.light[code + 1] - part < part - detail::curves.light[code]) ++code;
+        out = out << 8 | code;
     }
     return out;
 }

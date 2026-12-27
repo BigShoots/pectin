@@ -436,6 +436,115 @@ static void surface_displays() {
 }
 
 
+static void display_tints() {
+    using namespace pectin::display::tint;
+    const auto shade = [](int64_t blue) { auto m = Matrix::identity(); m.m[8] = blue; return m; };
+    constexpr uint32_t any[2] = {~0u, ~0u};
+    const auto on = [](uint32_t) { return true; };
+    const auto idle = [](uint32_t) { return false; };
+    bool soon;
+    {
+        Displays d;
+        assert(!d.set(0, Matrix::identity(), 0) && d.next(any, 1000000, soon, on, idle) == Displays::none && !soon);
+        d.show(0, 7, 0, 0);
+        assert(d.set(0, shade(10), 1000) && !d.set(0, shade(10), 2000));
+        // macOS gets a moment to draw by itself. Its picture then has the new matrix, and nothing is left to do.
+        assert(d.next(any, 1000 + Displays::patience_us - 1, soon, on, idle) == Displays::none && soon);
+        assert(d.next(any, 1000 + Displays::patience_us, soon, on, idle) == 0);
+        d.show(0, 8, d.display[0].id, 5000);
+        assert(d.next(any, 1000000, soon, on, idle) == Displays::none && !soon);
+
+        // A slow driver gets only the newest matrix. If that one changed while it was drawing, it has to draw again.
+        for (int64_t step = 20; step < 30; ++step) assert(d.set(0, shade(step), 1000000));
+        assert(d.next(any, 2000000, soon, on, idle) == 0);
+        const uint32_t drawn = d.display[0].id;
+        assert(d.set(0, shade(30), 2000000));
+        d.show(0, 8, drawn, 2000100);
+        assert(d.next(any, 2100000, soon, on, idle) == 0);
+        d.show(0, 8, d.display[0].id, 2100100);
+        assert(d.next(any, 3000000, soon, on, idle) == Displays::none);
+
+        // Off: exactly the identity again, which every picture without a conversion has.
+        assert(d.set(0, Matrix::identity(), 3000000) && d.display[0].id == 0);
+        assert(d.next(any, 4000000, soon, on, idle) == 0);
+        // It could not be drawn. That holds for this time only: macOS draws the next matrix itself and Night Shift is
+        // turned off again.
+        const uint32_t gave_up[2] = {d.display[0].change, ~0u};
+        assert(d.next(gave_up, 4000000, soon, on, idle) == Displays::none && !soon);
+        d.set(0, shade(2), 4000000);
+        d.show(0, 8, d.display[0].id, 4000000);
+        d.set(0, Matrix::identity(), 4000000);
+        assert(d.next(gave_up, 4100000, soon, on, idle) == 0);
+        d.show(0, 8, 0, 4000000);
+        assert(!d.stale(0));
+
+        // Nothing is on the screen after a mode change, or once the surface has a newer picture.
+        d.set(0, shade(1), 5000000);
+        d.show(0, 0, 0, 5000000);
+        assert(!d.stale(0));
+        d.show(0, 9, 0, 5000000);
+        assert(d.stale(0));
+        d.drawn(9);
+        assert(!d.stale(0));
+    }
+    {   // Two displays: the same matrix has one number, another one its own.
+        Displays d;
+        d.show(0, 1, 0, 0);
+        d.show(1, 2, 0, 0);
+        d.set(0, shade(5), 0);
+        d.set(1, shade(5), 0);
+        assert(d.display[0].id && d.display[0].id == d.display[1].id);
+        d.set(1, shade(6), 0);
+        assert(d.display[0].id != d.display[1].id);
+        assert(d.next(any, 100000, soon, on, [](uint32_t i) { return i == 0; }) == 1 && soon);
+        assert(d.next(any, 100000, soon, [](uint32_t i) { return i == 1; }, idle) == 1 && !soon);
+        d.show(1, 2, d.display[1].id, 100000);
+        assert(d.next(any, 100000, soon, on, idle) == 0);
+        // One that is off waits for the event that turns it on, without a timer.
+        assert(d.next(any, 100000, soon, [](uint32_t) { return false; }, idle) == Displays::none && !soon);
+    }
+    {   // The waiting thread: woken by a change, kept off by a picture of macOS, sent home by a closed client.
+        Displays d;
+        d.show(0, 3, 0, 0);
+        uint64_t now = 1000;
+        unsigned sleeps = 0;
+        bool owner = true, drawing = false;
+        uint32_t which = 0;
+        const auto clock = [&] { return now; };
+        const auto owned = [&] { return owner; };
+        const auto busy = [&](uint32_t) { return drawing; };
+        assert(wait(d, any, which, owned, on, busy, clock, [&](bool timer) {
+            now += 4000;
+            if (!sleeps++) { assert(!timer); d.set(0, shade(1), now); drawing = true; }
+            else assert(timer);
+            if (sleeps == 6) drawing = false;
+            return true;
+        }) == Wait::found && which == 0 && sleeps == 6);
+        d.show(0, 3, d.display[0].id, now);
+        assert(wait(d, any, which, owned, on, busy, clock, [&](bool timer) { assert(!timer); owner = false; return true; }) == Wait::closed);
+        owner = true;
+        assert(wait(d, any, which, owned, on, busy, clock, [](bool) { return false; }) == Wait::interrupted);
+    }
+    // The back buffer is free only without a picture in it.
+    assert(free(0, 0));
+    for (uint32_t state : {1u, 2u, 3u}) assert(!free(state, 0) && !free(state, 999999) && free(state, 1000000));
+    {   // A swap that comes while the old picture is drawn again is carried out afterwards, the last one only.
+        Again again;
+        again.begin(true);
+        assert(again.drawing && again.waits(1, 0) && again.waits(1, 500000) && !again.waits(1, 1000000) && !again.waits(0, 0));
+        again.swap(4, 3);
+        again.swap(5, 3);
+        assert(again.end() == 5 && !again.drawing && again.end() == 0);
+        again.begin(true);
+        again.swap(5, 3);
+        again.swap(3, 3);
+        assert(again.end() == 0);
+        again.begin(false);
+        assert(!again.drawing && !again.waits(1, 0) && again.end() == 0);
+    }
+    puts("PASS color matrices of two displays and pictures drawn again for them");
+}
+
 static void conversion_history() {
     pectin::display::ConversionHistory history{};
     history.copy_attempt(true);
@@ -460,6 +569,24 @@ static void conversion_history() {
     const auto stats = history.snapshot();
     assert(stats.rejected == 6 && stats.copies == 2);
     assert(stats.failures == 2 && stats.expired == 1 && stats.superseded == 1);
+}
+
+// During a fade the desktop is drawn again and again, and gives way whenever macOS draws.
+static void redraw_gives_way() {
+    using pectin::display::DirectDraw;
+    pectin::display::ConversionHistory history{};
+    assert(history.acquire());
+    history.finish(true, DirectDraw::drawn);
+    for (unsigned i = 0; i < 200; ++i) {
+        assert(!history.acquire());
+        history.finish(i % 7 != 0, DirectDraw::untouched);
+    }
+    assert(!history.acquire() && !history.snapshot().failures);   // macOS goes on where it was
+    history.finish(true, DirectDraw::failed);                     // the GPU got a job
+    assert(history.acquire() && history.snapshot().failures == 1);
+    history.finish(false, DirectDraw::drawn);                     // drawn, but the buffer was taken back
+    assert(history.acquire() && history.snapshot().failures == 2);
+    puts("PASS a redraw that gives way to macOS leaves the buffers' history alone");
 }
 
 static void swap_timing() {
@@ -589,10 +716,12 @@ int main() {
     cursor_scaling();
     cursor_plane();
     flip_wait();
+    redraw_gives_way();
     swap_timing();
     software_frame();
     observations();
     conversion_history();
+    display_tints();
     receipts();
     awaited_swaps();
     surface_displays();

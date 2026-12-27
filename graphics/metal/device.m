@@ -90,6 +90,7 @@ extern kern_return_t mach_vm_remap(mach_port_t task, mach_vm_address_t *addr, ma
                                    int flags, mach_port_t from, mach_vm_address_t at, int copy, int *now, int *most,
                                    unsigned inheritance);
 extern uint32_t IOSurfaceGetID(void *surface);
+extern void *IOSurfaceLookup(uint32_t surface);
 extern uint32_t IOSurfaceGetSeed(void *surface);
 extern void IOSurfaceIncrementUseCount(void *surface);
 extern void IOSurfaceDecrementUseCount(void *surface);
@@ -563,6 +564,7 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     NSUInteger _rvLvlOff[RV_MAX_LEVELS], _rvLvlPitch[RV_MAX_LEVELS];
     /* GPU-to-GPU dirty tracking & persistent UIF shadow cache generation (always on root) */
     float _hdrWhite; // nits of 1.0 in an HDR display's buffer (BGR10A2)
+    const float *_tint; // while a picture is converted for a display: its color matrix by rows, NULL without one
     uint8_t _cpuDirty;
     uint8_t _gpuNeedsCpuSync;
     uint32_t _lastIosurfSeed;
@@ -1258,6 +1260,7 @@ struct rv_mirror_set;
 static struct {
     mach_port_t accelPort;
     mach_port_t conn;
+    mach_port_t waitConn;   /* WindowServer, only for tint.h */
     id accelService;
     uint64_t registryID;
     uint32_t ver, iprev, totalQpus;
@@ -11452,14 +11455,31 @@ static kern_return_t rv_direct_call(uint64_t op, uint32_t sid, uint64_t a, uint6
     uint32_t n = out ? 4u : 0u;
     return IOConnectCallScalarMethod(gDev.conn, PECTIN_DIRECT_SCANOUT, in, 5u, out, out ? &n : NULL);
 }
-struct rv_direct { PectinV3DTexture *texture; PectinDisplay *display; int buffer, lost; uint32_t white; };
-static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uint32_t w, uint32_t h) {
-    static PectinV3DTexture *textures[2][2];
+/* The colors macOS wants on a display: the kernel's number for the matrix, 0 for none, and the matrix by rows. */
+struct rv_tint { uint32_t id; float matrix[9]; };
+static struct rv_tint rv_tint_read(uint64_t id, const uint64_t matrix[9]) {
+    struct rv_tint tint = {.id = (uint32_t)id};
+    for (int i = 0; i < 9; ++i) tint.matrix[i] = (float)((double)(int64_t)matrix[i] / 4294967296.0);
+    return tint;
+}
+static struct rv_tint rv_tint_of(unsigned which) {
+    const uint64_t in[5] = {10, 0, 0, 0, which};
+    uint64_t out[11] = {0};
+    uint32_t n = 11;
+    if (IOConnectCallScalarMethod(gDev.conn, PECTIN_DIRECT_SCANOUT, in, 5u, out, &n) != KERN_SUCCESS) return (struct rv_tint){0};
+    return rv_tint_read(out[0], out + 2);
+}
+struct rv_direct { PectinV3DTexture *texture; PectinDisplay *display; int buffer, lost, busy; unsigned which; uint32_t white; struct rv_tint tint; };
+/* again: the display whose picture is drawn once more (rv_tint_main), -1 for a new picture. */
+static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uint32_t w, uint32_t h, int again) {
+    static PectinV3DTexture *textures[2][2][2];
     static double retry[2];
-    struct rv_direct none = {.white = gDisplay.mode.white};
-    uint64_t out[4] = {0};
-    if (rv_off_word("directdisplay") || rv_direct_call(7, sid, 0, 0, 0, out) != KERN_SUCCESS || out[0] > 1u) return none;
-    const unsigned which = (unsigned)out[0];
+    struct rv_direct none = {.white = (again > 0 ? &gSecondDisplay : &gDisplay)->mode.white, .which = again > 0};
+    uint64_t out[14] = {0};
+    if (rv_off_word("directdisplay")) return none;
+    if (again >= 0) out[0] = (uint64_t)again;
+    else if (rv_direct_call(7, sid, 0, 0, 0, out) != KERN_SUCCESS || out[0] > 1u) return none;
+    const unsigned which = none.which = (unsigned)out[0];
     PectinDisplay *display = which ? &gSecondDisplay : &gDisplay;
     pectin_follow(display, w != display->mode.width || h != display->mode.height);
     const PectinDisplayMode mode = display->mode;
@@ -11469,11 +11489,12 @@ static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uin
     const uint32_t pitch = native ? mode.pitch : (w * 4u + 63u) & ~63u;   /* Raster::for_copy */
     const uint64_t bytes = (uint64_t)mode.pitch * mode.height;
     if (now < retry[which] || (pitch & 3u) || pitch < w * 4u || (uint64_t)pitch * h > bytes || !display->cpu[0]) return none;
-    const uint64_t in[6] = {0, sid, w, h, pitch, which};
-    uint32_t n = 4;
+    const uint64_t in[6] = {again >= 0 ? 9 : 0, sid, w, h, pitch, which};
+    uint32_t n = 14;
     const kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, PECTIN_DIRECT_SCANOUT, in, 6u, out, &n);
     if (kr != KERN_SUCCESS) {
-        if (kr != (kern_return_t)0xe00002d5) retry[which] = now + 1.0;   /* kIOReturnBusy: only this frame */
+        none.busy = kr == (kern_return_t)0xe00002d5;   /* kIOReturnBusy: only this frame */
+        if (!none.busy) retry[which] = now + 1.0;
         return none;
     }
     const int lost = (out[0] & 0x100u) != 0;   /* a job failed: no telling what the buffers hold */
@@ -11482,7 +11503,8 @@ static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uin
     const int i = out[0] ? 1 : 0;
     if (i) pectin_display_back(display, gDev.conn);
     uint8_t *cpu = display->cpu[i];
-    PectinV3DTexture **slot = &textures[which][i];
+    /* Another drawing of the shown picture runs beside the thread that owns the compositor's job. */
+    PectinV3DTexture **slot = &textures[again >= 0][which][i];
     if (!*slot) *slot = [[PectinV3DTexture alloc] init];
     PectinV3DTexture *t = *slot;
     if (out[0] > 1u || out[2] != bytes || !out[1] || !out[3] || !cpu || !t) {
@@ -11492,7 +11514,7 @@ static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uin
         return none;
     }
     const NSUInteger format = white ? 94u : 80u;
-    if (t->_boHandle && (t->_boHandle != (uint32_t)out[3] || t->_pixelFormat != format || t->_width != w || t->_height != h || t->_pitch != pitch))
+    if (again < 0 && t->_boHandle && (t->_boHandle != (uint32_t)out[3] || t->_pixelFormat != format || t->_width != w || t->_height != h || t->_pitch != pitch))
         mfws_onepass_forget(t->_boHandle);
     t->_device = dev; t->_conn = gDev.conn;
     t->_width = w; t->_height = h; t->_pitch = pitch;
@@ -11500,7 +11522,8 @@ static struct rv_direct rv_direct_target(PectinV3DDevice *dev, uint32_t sid, uin
     t->_boHandle = (uint32_t)out[3]; t->_gpuVa = (uint32_t)out[1];
     t->_contents = cpu; t->_iosurface = NULL; t->_parentBuf = nil;
     t->_cpuDirty = 0; t->_gpuNeedsCpuSync = 0;
-    return (struct rv_direct){t, display, i, lost, white};
+    return (struct rv_direct){.texture = t, .display = display, .buffer = i, .lost = lost, .which = which, .white = white,
+                              .tint = rv_tint_read(out[4], out + 5)};
 }
 
 /* overlap: the commit that draws a finished desktop picture does not wait for the GPU. The kernel flips to
@@ -11542,6 +11565,130 @@ static PectinDispatchQueue rv_overlap_queue(void) {
     return q;
 }
 
+struct Stage {
+    uint32_t sid;
+    uint64_t lastUse;
+    PectinV3DTexture *texture;
+    uint32_t tint;
+};
+struct Conversion {
+    PectinDisplayMode mode;
+    uint32_t sid, handle, va, width, height, white, tint;
+};
+static struct Conversion gConversions[2][2];   /* what each display's buffers hold, under gScanoutStagesLock */
+
+#include "renderer/tint.h"
+/* ---- A still desktop during a fade ----
+ * macOS changes a display's color matrix, for Night Shift every few moments, and draws nothing: on Apple hardware the
+ * display applies it. Here the matrix is part of the conversion, so this thread converts the picture on the screen
+ * again. The kernel says when (PECTIN_DIRECT_SCANOUT 8) and lets every picture of macOS go first. */
+static struct Stage gAgain[2];   /* for a display that has no direct target, under gScanoutStagesLock */
+/* Without the flush of -dealloc, which would send the job that the compositor is still recording. */
+static void rv_again_release(struct Stage *s) {
+    PectinV3DTexture *t = s->texture;
+    *s = (struct Stage){0};
+    if (!t) return;
+    rv_unmap_owned_bo(t->_conn, t->_boHandle, t->_ownedBoMap);
+    rv_release_bo(t->_conn, t->_boHandle);   /* the kernel keeps it for a job that uses it */
+    t->_boHandle = t->_gpuVa = 0;
+    t->_ownedBoMap = 0;
+    t->_contents = NULL;
+    [t release];
+}
+static enum rv_again rv_tint_convert_locked(PectinV3DDevice *dev, PectinV3DTexture *source, unsigned which, uint32_t sid) {
+    const uint32_t w = (uint32_t)source->_width, h = (uint32_t)source->_height;
+    uint64_t seq = 0;
+    const struct rv_direct target = rv_direct_target(dev, sid, w, h, (int)which);
+    if (target.lost) memset(gConversions, 0, sizeof(gConversions));
+    if (target.busy) return RV_AGAIN_LATER;
+    if (target.texture) {
+        target.texture->_tint = target.tint.id ? target.tint.matrix : NULL;
+        const int drawn = rv_gpu_copy_alone(source, target.texture, &seq);
+        target.texture->_tint = NULL;
+        /* rv_sd_take is left to the next picture of macOS. */
+        return pectin_end_tint(gDev.conn, drawn, sid, (uint32_t)target.buffer, seq, which, &gConversions[which][target.buffer].sid);
+    }
+    /* The surface has no direct way to this display: the kernel copies it, or its conversion. */
+    const struct rv_tint tint = rv_tint_of(which);
+    uint64_t in[6] = {11, sid, 0, 0, tint.id, which};
+    if (tint.id || target.white || source->_pixelFormat == 115u) {
+        struct Stage *own = &gAgain[which];
+        if (!own->texture || own->texture->_width != w || own->texture->_height != h ||
+            own->texture->_hdrWhite != (float)target.white) {
+            rv_again_release(own);
+            own->texture = pectin_create_present_stage(dev, w, h);
+            if (!own->texture) return RV_AGAIN_FAILED;
+            if (target.white) own->texture->_pixelFormat = 94u;
+            own->texture->_hdrWhite = (float)target.white;
+        }
+        own->sid = sid;
+        own->texture->_tint = tint.id ? tint.matrix : NULL;
+        const int drawn = rv_gpu_copy_alone(source, own->texture, &seq);
+        own->texture->_tint = NULL;
+        if (drawn != 1) return drawn == MFWS_OPEN ? RV_AGAIN_LATER : RV_AGAIN_FAILED;
+        if (seq && !mfws_wait_job(seq, NULL)) return RV_AGAIN_FAILED;
+        in[2] = own->texture->_boHandle;
+        in[3] = own->texture->_pitch;
+    }
+    const kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, PECTIN_DIRECT_SCANOUT, in, 6u, NULL, NULL);
+    return kr == KERN_SUCCESS ? RV_AGAIN_DONE : kr == (kern_return_t)0xe00002d5 ? RV_AGAIN_LATER : RV_AGAIN_FAILED;
+}
+static enum rv_again rv_tint_convert(PectinV3DDevice *dev, unsigned which, uint32_t sid) {
+    void *surface = IOSurfaceLookup(sid);
+    if (!surface) return RV_AGAIN_FAILED;
+    enum rv_again result = RV_AGAIN_FAILED;
+    const uint32_t kind = IOSurfaceGetPixelFormat(surface);
+    uint32_t handle = 0, va = 0;
+    if ((kind == 0x42475241u || kind == 0x52476841u) && IOSurfaceLock(surface, 1u, NULL) == KERN_SUCCESS) {
+        /* An import of its own, so that WindowServer can release its texture meanwhile. */
+        if (pectin_import(gDev.conn, sid, &handle, &va)) {
+            PectinV3DTexture *source = [[PectinV3DTexture alloc] init];
+            source->_device = dev; source->_conn = gDev.conn;
+            source->_pixelFormat = kind == 0x42475241u ? 80u : 115u;
+            source->_width = IOSurfaceGetWidth(surface); source->_height = IOSurfaceGetHeight(surface);
+            source->_pitch = IOSurfaceGetBytesPerRow(surface);
+            source->_bytesLen = IOSurfaceGetAllocSize(surface);
+            source->_contents = IOSurfaceGetBaseAddress(surface);
+            source->_iosurface = surface;
+            source->_lastIosurfSeed = IOSurfaceGetSeed(surface);
+            source->_cpuDirty = 1;
+            source->_boHandle = handle; source->_gpuVa = va;
+            if (source->_width <= 4096u && source->_height <= 2160u) {
+                os_unfair_lock_lock(&gScanoutStagesLock);
+                result = rv_tint_convert_locked(dev, source, which, sid);
+                os_unfair_lock_unlock(&gScanoutStagesLock);
+            }
+            rv_release_bo(gDev.conn, handle);   /* as above, and it holds the surface */
+            source->_iosurface = NULL; source->_contents = NULL;
+            source->_boHandle = source->_gpuVa = 0;
+            [source release];
+        }
+        IOSurfaceUnlock(surface, 1u, NULL);
+    }
+    CFRelease(surface);
+    return result;
+}
+static enum rv_again rv_tint_draw(void *device, unsigned which, uint32_t sid) {
+    enum rv_again result;
+    @autoreleasepool { result = rv_tint_convert((PectinV3DDevice *)device, which, sid); }
+    if (result == RV_AGAIN_FAILED) PECTIN_PRESENT_LOG("display %u: surface %u not drawn again for new colors", which, (unsigned)sid);
+    return result;
+}
+static void *rv_tint_main(void *device) {
+    const kern_return_t kr = pectin_follow_tints(gDev.waitConn, rv_tint_draw, device);
+    PECTIN_PRESENT_LOG("a still desktop keeps its colors from now on: 0x%x", (unsigned)kr);
+    (void)kr;
+    IOServiceClose(gDev.waitConn);
+    return NULL;
+}
+/* From the thread that draws the desktop. */
+static void rv_tint_start(PectinV3DDevice *device) {
+    static BOOL started;
+    if (started || !gDev.waitConn) return;
+    started = YES;
+    if (!mf_thread_start("pectin.graphics.tint", rv_tint_main, [device retain])) [device release];
+}
+
 /* shown: no, the surface gets another picture before its swap. What changed stays on record for the next copy. */
 static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture *source, BOOL shown, BOOL mayOverlap, uint64_t *job) {
     const BOOL bgra = source && (source->_pixelFormat == 80u || source->_pixelFormat == 81u);
@@ -11559,51 +11706,47 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
     // Write the display's back buffer directly when there is one. Otherwise
     // convert RGhA at surface size. The framebuffer that receives the swap
     // owns the output timing and scaling, and copies BGRA surfaces itself on
-    // an SDR display. An HDR one needs every surface converted.
+    // an SDR display. An HDR one needs every surface converted, and so does
+    // one with a color matrix. The surface itself stays as macOS drew it.
+    rv_tint_start(device);
     os_unfair_lock_lock(&gScanoutStagesLock);
-    struct Stage {
-        uint32_t sid;
-        uint64_t lastUse;
-        PectinV3DTexture *texture;
-    };
     static struct Stage stages[12];
     static uint64_t sequence;
     struct Stage *slot = &stages[0];
     int fresh = 0;   /* the stage does not hold the surface's previous conversion */
-    struct Conversion {
-        PectinDisplayMode mode;
-        uint32_t sid, handle, va, width, height, white;
-    };
-    static struct Conversion history[2][2];   /* what each display's buffers hold */
     static uint32_t lastSource; // diagnostic comparison only, under gScanoutStagesLock
     int otherSlot = 0, remapped = 0;
     struct Conversion next = {0};
     const uint64_t acquireStart = rv_uptime_ns();
-    const struct rv_direct target = rv_direct_target(device, sid, width, height);
+    const struct rv_direct target = rv_direct_target(device, sid, width, height, -1);
     PectinV3DTexture *direct = target.texture;
     const int directIndex = direct ? target.buffer : -1, lost = target.lost;
     const unsigned which = direct ? target.display->index : 0;
-    struct Conversion *held = direct ? &history[which][directIndex] : NULL;
+    struct Conversion *held = direct ? &gConversions[which][directIndex] : NULL;
     const uint64_t acquireTime = rv_uptime_ns() - acquireStart;
-    if (lost || !direct) memset(history, 0, sizeof(history));
-    if (bgra && !direct && !target.white) {
+    if (lost || !direct) memset(gConversions, 0, sizeof(gConversions));
+    const struct rv_tint tint = direct ? target.tint : rv_tint_of(target.which);
+    const BOOL plain = !target.white && !tint.id;
+    if (bgra && !direct && plain) {
         rv_direct_call(3, sid, 0, 0, 0, NULL);
         os_unfair_lock_unlock(&gScanoutStagesLock);
         return;
     }
     if (direct) {
-        next = (struct Conversion){target.display->mode, sid, direct->_boHandle, direct->_gpuVa, width, height, target.white};
+        next = (struct Conversion){target.display->mode, sid, direct->_boHandle, direct->_gpuVa, width, height, target.white, tint.id};
         const struct Conversion prev = *held;
-        otherSlot = history[which][1 - directIndex].sid == sid;
+        otherSlot = gConversions[which][1 - directIndex].sid == sid;
         remapped = prev.handle != next.handle || prev.va != next.va || prev.width != width || prev.height != height ||
-                   prev.white != target.white || !pectin_same_mode(prev.mode, next.mode);
+                   prev.white != target.white || prev.tint != tint.id || !pectin_same_mode(prev.mode, next.mode);
         fresh = prev.sid != sid || remapped;
         // Consume both the selected buffer and the old location of this surface, on either display.
         // Only a successful handoff can establish the next reusable conversion.
         held->sid = 0;
         for (unsigned i = 0; i < 4; ++i)
-            if (history[i / 2][i % 2].sid == sid) history[i / 2][i % 2].sid = 0;
+            if (gConversions[i / 2][i % 2].sid == sid) gConversions[i / 2][i % 2].sid = 0;
     }
+    for (unsigned i = 0; i < 2; ++i)
+        if (gAgain[i].sid == sid) rv_again_release(&gAgain[i]);   /* the surface has a new picture */
     if (direct) {
         for (unsigned i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
             if (stages[i].sid != sid || !stages[i].texture) continue;
@@ -11628,23 +11771,26 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
             slot->sid = sid;
             fresh = 1;
         }
+        if (slot->tint != tint.id) fresh = 1;
+        slot->tint = tint.id;
         slot->lastUse = ++sequence;
     }
     PectinV3DTexture *stage = direct ? direct : slot->texture;
     if (stage) {
+        stage->_tint = tint.id ? tint.matrix : NULL;
         int rects[RV_SD_MAX_RECTS][4];
         int nrects = rv_sd_take(sid, width, height, IOSurfaceGetSeed(source->_iosurface), fresh, rects);
         if (rv_off_word("stagedamage")) nrects = -1;
         int converted;
         /* onepass: in the job that is still open, or (0) as its own job */
-        const bool fused = !fresh && !target.white && rv_gpu_onepass(source, stage, rects, nrects);
+        const bool fused = !fresh && plain && rv_gpu_onepass(source, stage, rects, nrects);
         mfcs_perf_scanout(acquireTime, direct ? directIndex : -1, fresh, nrects < 0, fused,
                           lastSource == sid, otherSlot, lost, remapped);
         lastSource = sid;
         if (fused) {
             converted = 1;
         } else if (mfws_submit(), nrects >= 0) {
-            converted = (!target.white && rv_gpu_copy_tiles(source, stage, rects, nrects)) ||
+            converted = (plain && rv_gpu_copy_tiles(source, stage, rects, nrects)) ||
                         rv_gpu_copy_rects(source, stage, rects, nrects);
         } else {
             const float rect[4] = {0, 0, (float)(width - 1), (float)(height - 1)};
@@ -11652,10 +11798,11 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
             converted = rv_gpu_copy_quad(source, stage, 0, 0, (int)width, (int)height,
                                          0.0f, 0.0f, (float)width, (float)height, rect, 1);
         }
+        stage->_tint = NULL;
         if (converted) {
             const uint64_t seq = direct && mayOverlap && !rv_off_word("overlap") && rv_overlap_queue() ? mfws_submit_nowait() : 0;
             if (!seq) mfws_flush();
-            if (!target.white) rv_gpu_onepass_pair(source, stage);
+            if (plain) rv_gpu_onepass_pair(source, stage);
             if (direct) {
                 const kern_return_t rc = rv_direct_call(1, sid, (uint64_t)directIndex, seq, which, NULL);
                 if (seq && rc != KERN_SUCCESS) mfws_flush();
@@ -11670,8 +11817,8 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
                 os_unfair_lock_unlock(&gScanoutStagesLock);
                 return;
             }
-            const uint64_t args[3] = {sid, stage->_boHandle, stage->_pitch};
-            const kern_return_t rc = IOConnectCallScalarMethod(gDev.conn, PECTIN_REGISTER_SCANOUT_CONVERSION, args, 3u, NULL, NULL);
+            const uint64_t args[4] = {sid, stage->_boHandle, stage->_pitch, tint.id};
+            const kern_return_t rc = IOConnectCallScalarMethod(gDev.conn, PECTIN_REGISTER_SCANOUT_CONVERSION, args, 4u, NULL, NULL);
             static uint32_t sLogW = 0, sLogH = 0;
             if (rc != KERN_SUCCESS || sequence <= 8u || width != sLogW || height != sLogH) {
                 sLogW = width; sLogH = height;
@@ -12629,6 +12776,7 @@ PECTIN_RESOLVE_FALLBACK
             count == 1u && outputs == 2u) {
             gDev.displayDirectedSwaps = 1;
             PECTIN_TRACE("IOMFB display-directed hardware swaps enabled");
+            if (IOServiceOpen(port, mach_task_self(), 0, &gDev.waitConn) != KERN_SUCCESS) gDev.waitConn = 0;   /* tint.h */
         }
     }
     if (gDev.isWindowServer && gDev.conn && !gDisplay.cpu[0] &&
