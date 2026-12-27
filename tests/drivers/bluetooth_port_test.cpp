@@ -151,7 +151,7 @@ static bool half_sent() {
     for (int i = 0; i < 7; ++i) {
         const auto b = p.s.tx_buf[p.s.tx_head++];
         --p.s.tx_count;
-        p.s.sent.chipQuery(b);
+        p.s.sent.command(b);
         chip.receive(b);
     }
     p.close();

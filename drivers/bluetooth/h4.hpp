@@ -30,6 +30,10 @@ struct H4Data {
     }
 };
 
+inline constexpr uint16_t kReset = 0x0c03;
+inline constexpr uint16_t kReadChipVersion = 0xfc79;
+inline constexpr uint16_t kLeCreateConnectionCancel = 0x200e;
+
 // Observe only commands actually sent to the chip. BlueTool's local
 // firmware probe never goes over this wire.
 struct H4Commands {
@@ -40,8 +44,9 @@ struct H4Commands {
     // The next byte starts a packet.
     bool idle() const { return !remaining && !header && data.idle(); }
 
-    bool chipQuery(uint8_t b) {
-        if (remaining) return --remaining == 0 && opcode == 0xfc79;
+    // Returns the opcode with the last byte of a command, otherwise 0.
+    uint16_t command(uint8_t b) {
+        if (remaining) return --remaining ? 0 : opcode;
         if (!header) {
             if (!data.consume(b) && b == 1) header = 3;
         } else if (--header == 2) {
@@ -50,18 +55,29 @@ struct H4Commands {
             opcode |= uint16_t(b) << 8;
         } else {
             remaining = b;
-            return !remaining && opcode == 0xfc79;
+            return remaining ? 0 : opcode;
         }
-        return false;
+        return 0;
     }
 };
 
 struct ChipReports {
     uint32_t queries, replies, substituted;
+    uint32_t cancels, cancelReplies, withheld;
+    uint32_t completionsWithheld;
+    uint32_t openCancels;
+    bool completionDue; // a reply was withheld, its connection complete may follow
     uint8_t status, chip, length;
+
+    void sent(uint16_t opcode) {
+        if (opcode == kReadChipVersion) ++queries;
+        if (opcode == kLeCreateConnectionCancel) { ++cancels; ++openCancels; }
+        if (opcode == kReset) { openCancels = 0; completionDue = false; }
+    }
 };
 
-// Only Command Complete events must wait for the full return parameters.
+// Command Complete events, and LE events after a withheld reply, must wait for
+// the rest of the packet.
 // The serial worker reserves room for one complete event before reading.
 struct H4Receive {
     H4Data data;
@@ -86,11 +102,36 @@ struct H4Receive {
         packet[used++] = b;
         if (used < 3) return;
         const unsigned length = packet[2];
-        if (packet[1] != 0x0e) {
+        if (used == 3 && packet[1] != 0x0e && !(packet[1] == 0x3e && report.completionDue)) {
             passthrough = length;
         } else if (used < 3 + length) {
             return;
-        } else if (length >= 4 && packet[4] == 0x79 && packet[5] == 0xfc) {
+        } else if (packet[1] == 0x0e && length >= 4 && packet[4] == 0x0e && packet[5] == 0x20) {
+            ++report.cancelReplies;
+            // If a device connects just after a scan has started, the chip adds
+            // this reply and then a cancelled connection, both unasked.
+            // bluetoothd restarts on a reply to a command it did not send, and
+            // can lose the record of a paired device that it is saving.
+            if (!report.openCancels) {
+                ++report.withheld;
+                report.completionDue = true;
+                used = 0;
+                return;
+            }
+            --report.openCancels;
+            report.completionDue = false;
+        } else if (packet[1] == 0x3e && length >= 2 && (packet[3] == 0x01 || packet[3] == 0x0a)) {
+            // bluetoothd would take the cancelled connection for the end of its
+            // next attempt, try again while that one is running and restart. If
+            // macOS has sent a cancel meanwhile, the event may be its own.
+            const bool unasked = report.completionDue && !report.openCancels && packet[4] == 0x02;
+            report.completionDue = false;
+            if (unasked) {
+                ++report.completionsWithheld;
+                used = 0;
+                return;
+            }
+        } else if (packet[1] == 0x0e && length >= 4 && packet[4] == 0x79 && packet[5] == 0xfc) {
             ++report.replies;
             report.status = packet[6];
             report.length = length;

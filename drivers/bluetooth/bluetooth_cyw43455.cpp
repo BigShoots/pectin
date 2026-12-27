@@ -498,7 +498,7 @@ void tx_discard_locked(BtUartService *s) noexcept {
     H4Commands wire = s->sent;
     uint32_t n = 0u;
     while (n < s->tx_count && !wire.idle()) {
-        (void)wire.chipQuery(s->tx_buf[(s->tx_head + n) % kTxRingSize]);
+        (void)wire.command(s->tx_buf[(s->tx_head + n) % kTxRingSize]);
         ++n;
     }
     s->tx_count = n;
@@ -575,6 +575,10 @@ void publish_chip_report(BtUartService *s, ChipReports report) noexcept {
     kpi_IORegistryEntry_setPropU64(s, "PectinChipQueries", report.queries, 32u);
     kpi_IORegistryEntry_setPropU64(s, "PectinChipReplies", report.replies, 32u);
     kpi_IORegistryEntry_setPropU64(s, "PectinChipSubstitutions", report.substituted, 32u);
+    kpi_IORegistryEntry_setPropU64(s, "PectinCancelCommands", report.cancels, 32u);
+    kpi_IORegistryEntry_setPropU64(s, "PectinCancelReplies", report.cancelReplies, 32u);
+    kpi_IORegistryEntry_setPropU64(s, "PectinCancelRepliesWithheld", report.withheld, 32u);
+    kpi_IORegistryEntry_setPropU64(s, "PectinCancelCompletionsWithheld", report.completionsWithheld, 32u);
     if (!report.replies) return;
     kpi_IORegistryEntry_setPropU64(s, "PectinLastChipStatus", report.status, 8u);
     kpi_IORegistryEntry_setPropU64(s, "PectinLastChipID", report.chip, 8u);
@@ -642,7 +646,7 @@ void bt_io_worker(void *arg) {
     for (;;) {
         kpi_IOLockLock(s->lock);
         bool did_work = false;
-        const uint32_t queries = s->reports.queries, replies = s->reports.replies;
+        const auto before = s->reports;
 
         /* 1. Drain HW RX FIFO -> H4 filter -> RX ring */
         if (rx_pump_locked(s) > 0u) did_work = true;
@@ -656,7 +660,7 @@ void bt_io_worker(void *arg) {
                 s->tx_head = (s->tx_head + 1u) % kTxRingSize;
                 --s->tx_count;
                 s->uarta.wr32(kUartRbrThrDll, b);
-                if (s->sent.chipQuery(b)) ++s->reports.queries;
+                s->reports.sent(s->sent.command(b));
                 ++pumped;
                 did_work = true;
             }
@@ -669,7 +673,9 @@ void bt_io_worker(void *arg) {
             last_io_us = now_usec();
             const auto report = s->reports;
             kpi_IOLockUnlock(s->lock);
-            if (report.queries != queries || report.replies != replies)
+            if (report.queries != before.queries || report.replies != before.replies ||
+                report.cancels != before.cancels || report.cancelReplies != before.cancelReplies ||
+                report.completionsWithheld != before.completionsWithheld)
                 publish_chip_report(s, report);
             continue;
         }
