@@ -1,4 +1,4 @@
-"""Run CPU entry and the EL1 fast path on an emulated Cortex-A76, without Apple media."""
+"""Run CPU entry, the EL1 fast path and the emulated instructions on an emulated Cortex-A76, without Apple media."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
@@ -14,9 +14,9 @@ tests = root / "tests/cpu"
 compiler = ["aarch64-elf-gcc", "-ffreestanding", "-nostdlib", "-mcpu=cortex-a76", "-mgeneral-regs-only"]
 
 
-def run(image, machine, expected, seconds):
+def run(image, machine, expected, seconds, *options):
     command = ["qemu-system-aarch64", "-machine", machine, "-cpu", "cortex-a76",
-               "-nodefaults", "-display", "none", "-serial", "stdio", "-nic", "none", "-kernel", image]
+               "-nodefaults", "-display", "none", "-serial", "stdio", "-nic", "none", "-kernel", image, *options]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as vm, selectors.DefaultSelector() as poll:
         try:
             poll.register(vm.stdout, selectors.EVENT_READ)
@@ -58,6 +58,16 @@ def fast_path(work):
     return run(image, "virt", b"PASS fast path for undefined instructions\n", 30)
 
 
+def emulation(work):
+    image = work / "emulation.elf"
+    subprocess.run([*compiler, "-Os", "-Wall", "-Wextra", "-Werror", "-ffixed-x18", "-mstrict-align", "-fno-pic",
+                    "-I", translation, "-Wl,-Ttext=0x40080000,--no-warn-rwx-segments", tests / "emulation_entry.S",
+                    tests / "emulation.c", translation / "el1_shim.c", translation / "float_path.c",
+                    translation / "x86_float.S", translation / "complex_float.S", translation / "unaligned.S",
+                    "-o", image], check=True)
+    return run(image, "virt", b"PASS unaligned atomics and runs of complex instructions\n", 120, "-smp", "4")
+
+
 with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor() as pool:
-    for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path)):
+    for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path, emulation)):
         print(result)
