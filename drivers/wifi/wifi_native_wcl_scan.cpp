@@ -53,10 +53,12 @@ bool read_wcl_scan_request(ByteView wire, WclScanRequest &out) noexcept {
 bool build_scan_target(const WclScanRequest &request, const FirmwareScanChannels &allowed, EscanTarget &target,
                        uint16_t (&channels)[kFirmwareScanChannelMax], ByteView (&ssids)[kEscanMaxSsids]) noexcept {
     if (request.channel_count > kEscanMaxChannels || request.ssid_count > kEscanMaxSsids) return false;
-    // A hidden network answers only when asked by name. Every other scan listens, so it reveals no names.
-    // The channels stay the same either way. The firmware decides where it may transmit.
-    const bool named = request.scan_type == 1 && request.name.count && !request.ssid_count;
-    target = {named, channels, 0, ssids, named ? 1 : request.ssid_count};
+    // A hidden network answers only when asked by name. macOS puts one name in the request when the user picks a
+    // network, and a list when it reconnects by itself. As in Apple's driver, the list replaces the single name.
+    // Every other scan listens, so it reveals no names. The firmware decides where it may transmit.
+    const bool active = request.scan_type == 1 && (request.name.count || request.ssid_count);
+    const bool single = active && !request.ssid_count;
+    target = {active, channels, 0, ssids, single ? 1 : request.ssid_count};
     for (unsigned index = 0; index < allowed.count; ++index) {
         const auto channel = allowed.entries[index];
         bool selected = !request.channel_count;
@@ -68,7 +70,7 @@ bool build_scan_target(const WclScanRequest &request, const FirmwareScanChannels
         if (selected) channels[target.channel_count++] = channel.chanspec;
     }
     if (!target.channel_count) return false;
-    if (named) ssids[0] = request.name;
+    if (single) ssids[0] = request.name;
     for (unsigned index = 0; index < request.ssid_count; ++index)
         if (!request.ssid_at(index, ssids[index])) return false;
     return true;

@@ -174,7 +174,17 @@ void test_named_scan() {
     store_le32(wire + 0x40, 1);
     store_le32(wire + 0x1318, 1);
     store_le32(wire + 0x1320, 2);
-    CHECK(build() && !target.active && target.ssid_count == 1 && ssids[0].count == 2);
+    CHECK(build() && target.active && target.ssid_count == 1 && ssids[0].count == 2);
+
+    // macOS reconnects by itself with a list of names. An empty name asks for every network.
+    store_le32(wire + 0x1318, 3);
+    store_le32(wire + 0x1320 + 56, sizeof(kSsid));
+    std::memcpy(wire + 0x1324 + 56, kSsid, sizeof(kSsid));
+    CHECK(build() && target.active && target.ssid_count == 3 && target.channel_count == 3);
+    CHECK(ssids[1].count == sizeof(kSsid) && !std::memcmp(ssids[1].bytes, kSsid, sizeof(kSsid)) && !ssids[2].count);
+    store_le32(wire + 0x40, 2);
+    CHECK(build() && !target.active && target.ssid_count == 3);
+    store_le32(wire + 0x40, 1);
     store_le32(wire + 0x1318, 0);
     store_le32(wire + 0x1c, 32);
     CHECK(build() && target.active && ssids[0].count == 32);
