@@ -11,6 +11,8 @@ namespace pectin::sdio {
 class Bcm2712Host {
 public:
     bool initialize(bool is_d0) noexcept;
+    // Switches WLAN off and on again, which discards its firmware. The DAT1 interrupt must be paused.
+    bool restart() noexcept;
     ~Bcm2712Host();
 
     bool read(unsigned function, uint32_t address, uint8_t &value) noexcept;
@@ -25,6 +27,8 @@ public:
     uint16_t wlan_device_id() const noexcept { return wlan_device_id_; }
 
 private:
+    bool bring_up() noexcept;
+    void stop_controller() noexcept;
     bool reset(unsigned mask) noexcept;
     bool clock(uint32_t hz) noexcept;
     bool command(unsigned index, uint32_t argument, unsigned flags, uint32_t &response,
