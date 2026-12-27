@@ -1419,6 +1419,23 @@ emit_var_flags(struct mf_cl *bcl, uint32_t n, const uint32_t *flags,
    return any;
 }
 
+/* How many values of each attribute a shader reads: those it was compiled for, and what V3D wants on top.
+ * With a built-in it has to read attribute 0 (GFXH-1602, counted in nir_to_vir.c). One that reads no attribute hangs
+ * the GPU (GFXH-930), so it reads 'spare'. GL lists only what the vertex shader reads, Metal all that is declared.
+ * Returns the first attribute that is read. */
+static uint32_t
+attribute_values(const struct v3d_vs_prog_data *pd, uint32_t count, uint32_t spare, uint8_t values[16])
+{
+   memcpy(values, pd->vattr_sizes, 16);
+   if (!values[0] && (pd->uses_vid || pd->uses_biid || pd->uses_iid))
+      values[0] = 1;
+   for (uint32_t i = 0; i < count; i++)
+      if (values[i])
+         return i;
+   values[spare] = 1;
+   return spare;
+}
+
 static bool
 stencil_keeps(const struct mf_stencil_face *f)
 {
@@ -1581,10 +1598,21 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
    const struct v3d_vs_prog_data *csd = (const void *)p->cs.prog_data;
    const struct v3d_vs_prog_data *vsd = (const void *)p->vs.prog_data;
    const struct v3d_fs_prog_data *fsd = (const void *)p->fs.prog_data;
-   const bool cs_uses_builtins = csd->uses_iid || csd->uses_biid || csd->uses_vid;
-   bool cs_loaded_any = false;
-   uint32_t num_attrs = 0;
-   for (uint32_t i = 0; i < p->num_vattrs; i++) {
+   const uint32_t num_attrs = MAX2(p->num_vattrs, 1);
+   uint8_t cs_values[16], vs_values[16];
+   attribute_values(csd, num_attrs, attribute_values(vsd, num_attrs, 0, vs_values), cs_values);
+   for (uint32_t i = 0; i < num_attrs; i++) {
+      if (!csd->vattr_sizes[i] && !vsd->vattr_sizes[i] && (cs_values[i] || vs_values[i])) {
+         /* No shader wants the value. The vertex buffer may be too small for the draw. */
+         mf_cl_emit_struct(ind, GL_SHADER_STATE_ATTRIBUTE_RECORD, attr) {
+            attr.address = mf_addr(job->indirect_bo, 0);
+            attr.type = ATTRIBUTE_FLOAT;
+            attr.vec_size = 1;
+            attr.number_of_values_read_by_coordinate_shader = cs_values[i];
+            attr.number_of_values_read_by_vertex_shader = vs_values[i];
+         }
+         continue;
+      }
       const uint8_t vbslot = draw->attr_vb[i];
       const struct mf_vertex_buffer *vb =
          (vbslot >= 1 && vbslot <= 4) ? &draw->extra_vbs[vbslot - 1] : &draw->vb;
@@ -1647,30 +1675,9 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
          attr.stride = vb->stride;
          attr.instance_divisor = draw->attr_divisor[i];
          attr.maximum_index = 0xffffff;
-         attr.number_of_values_read_by_coordinate_shader = csd->vattr_sizes[i];
-         attr.number_of_values_read_by_vertex_shader = vsd->vattr_sizes[i];
-         /* GFXH-930 / GFXH-1602 workarounds, as in v3dx_draw.c */
-         if (csd->vattr_sizes[i])
-            cs_loaded_any = true;
-         if (i == 0 && cs_uses_builtins && !cs_loaded_any) {
-            attr.number_of_values_read_by_coordinate_shader = 1;
-            cs_loaded_any = true;
-         } else if (i == p->num_vattrs - 1 && !cs_loaded_any) {
-            attr.number_of_values_read_by_coordinate_shader = 1;
-            cs_loaded_any = true;
-         }
+         attr.number_of_values_read_by_coordinate_shader = cs_values[i];
+         attr.number_of_values_read_by_vertex_shader = vs_values[i];
       }
-      num_attrs++;
-   }
-   if (num_attrs == 0) {
-      mf_cl_emit_struct(ind, GL_SHADER_STATE_ATTRIBUTE_RECORD, attr) {
-         attr.address = mf_addr(job->indirect_bo, 0);
-         attr.type = ATTRIBUTE_FLOAT;
-         attr.vec_size = 1;
-         attr.number_of_values_read_by_coordinate_shader = 1;
-         attr.number_of_values_read_by_vertex_shader = 1;
-      }
-      num_attrs = 1;
    }
    if (draw->vb.bo)
       mf_job_add_bo(job, draw->vb.bo);
