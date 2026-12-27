@@ -41,7 +41,7 @@ static void fragmented() {
         assert(!l.counts.substituted && !l.counts.status);
         l.output.clear();
         l.read({response.begin(), response.begin()+split});
-        l.rx = {}; // serial port closed mid-event
+        l.rx = {}; // the chip went silent mid-event
         l.read(response);
         assert(l.output == mapped && l.counts.replies == 2);
     }

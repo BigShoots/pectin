@@ -116,8 +116,13 @@ struct alignas(8) BtUartService {
     uint8_t bt_cmd[264];
     uint32_t bt_cmd_len;
 
+    /* Both follow the wire, not the port. The chip does not know when /dev/cu.BLTH
+     * is closed, so opening or closing it can fall into the middle of a packet. */
     H4Receive receiver;
     H4Commands sent;
+    uint64_t last_rx_us;
+    bool rx_deliver; /* the port was open when the packet being received began */
+
     ChipReports reports;
 
     /* IOLockSleep wait channels */
@@ -461,6 +466,47 @@ void tx_update_state_locked(BtUartService *s) noexcept {
     }
 }
 
+/* Read the UART and pass on the packets that began while bluetoothd had the port open.
+ * Leaves >=260 B headroom for an atomic Command Complete event. Hardware auto-RTS/CTS
+ * pauses CYW43455 cleanly whenever the ring approaches full. */
+uint32_t rx_pump_locked(BtUartService *s) noexcept {
+    uint32_t n = 0u;
+    while (n < 64u && (kRxRingSize - s->rx_count) >= 260u) {
+        if ((s->uarta.rd32(kUartLsr) & kLsrDr) == 0u) break;
+        const uint8_t b = static_cast<uint8_t>(s->uarta.rd32(kUartRbrThrDll) & 0xffu);
+        if (s->receiver.idle()) s->rx_deliver = s->acquired && s->active && !s->is_bluetool;
+        s->receiver.receive(b, s->reports, [s](const uint8_t *bytes, uint32_t count) {
+            if (s->rx_deliver) rx_push_locked(s, bytes, count);
+        });
+        ++n;
+    }
+    if (n > 0u) s->last_rx_us = now_usec();
+    return n;
+}
+
+/* Forget received data, including the rest of a packet that is still arriving. */
+void rx_discard_locked(BtUartService *s) noexcept {
+    s->rx_head = s->rx_tail = s->rx_count = 0u;
+    s->rx_deliver = false;
+    s->port_state |= kPdSRxqEmpty;
+    s->port_state &= ~(kPdSRxqFull | kPdSRxqHighWater);
+}
+
+/* Drop queued packets, but finish the one the chip has seen the start of. It would
+ * otherwise take the next command for the missing bytes. */
+void tx_discard_locked(BtUartService *s) noexcept {
+    H4Commands wire = s->sent;
+    uint32_t n = 0u;
+    while (n < s->tx_count && !wire.idle()) {
+        (void)wire.chipQuery(s->tx_buf[(s->tx_head + n) % kTxRingSize]);
+        ++n;
+    }
+    s->tx_count = n;
+    s->tx_tail = (s->tx_head + n) % kTxRingSize;
+    s->bt_cmd_len = 0u;
+    tx_update_state_locked(s);
+}
+
 /* BlueTool probe shim (ONLY active when /usr/sbin/BlueTool holds /dev/cu.BLTH).
  * Stock macOS BlueTool's updateFirmwareInSerialFlash() sends 0x0c03, 0xfc79, and 0x1001
  * and fails with rc=10 unless it recognizes an Apple chip ID; returning chip=0x5c / fw=0x86
@@ -585,7 +631,9 @@ void setup_uarta_irq(BtUartService *s) noexcept {
 }
 
 /* --------------------------------------------------------------------------
- * Background UART I/O pump thread (0% CPU when closed; interrupt-driven when open)
+ * Background UART I/O pump thread (interrupt-driven). It keeps reading while the port is
+ * closed. Otherwise RTS stops the chip in the middle of a packet, and the rest of it
+ * arrives in the next session.
  * -------------------------------------------------------------------------- */
 void bt_io_worker(void *arg) {
     auto *s = static_cast<BtUartService *>(arg);
@@ -593,31 +641,11 @@ void bt_io_worker(void *arg) {
 
     for (;;) {
         kpi_IOLockLock(s->lock);
-        while (!s->acquired || !s->active) {
-            if (s->irq_enabled) s->uarta.wr32(kUartIerDlh, 0x00u);
-            kpi_IOLockSleep(s->lock, &s->worker_chan, kThreadUnint);
-        }
-
         bool did_work = false;
         const uint32_t queries = s->reports.queries, replies = s->reports.replies;
-        const bool bluetool_mode = s->is_bluetool;
 
-        /* 1. Drain HW RX FIFO -> H4 filter -> RX ring (leave >=260 B headroom for atomic CC event;
-         * hardware auto-RTS/CTS pauses CYW43455 cleanly whenever ring approaches full) */
-        if (!bluetool_mode) {
-            uint32_t rx_n = 0u;
-            while (rx_n < 64u && (kRxRingSize - s->rx_count) >= 260u) {
-                if ((s->uarta.rd32(kUartLsr) & kLsrDr) == 0u) break;
-                const uint8_t b = static_cast<uint8_t>(s->uarta.rd32(kUartRbrThrDll) & 0xffu);
-                s->receiver.receive(b, s->reports, [s](const uint8_t *bytes, uint32_t count) {
-                    rx_push_locked(s, bytes, count);
-                });
-                ++rx_n;
-            }
-            if (rx_n > 0u) {
-                did_work = true;
-            }
-        }
+        /* 1. Drain HW RX FIFO -> H4 filter -> RX ring */
+        if (rx_pump_locked(s) > 0u) did_work = true;
 
         /* 2. Pump TX ring -> HW TX FIFO (hardware AFE handles CTS pacing automatically) */
         if (s->tx_count > 0u) {
@@ -647,7 +675,7 @@ void bt_io_worker(void *arg) {
         }
 
         if (s->irq_enabled && s->irq_lock) {
-            const bool want_rx = !bluetool_mode && (kRxRingSize - s->rx_count) >= 260u;
+            const bool want_rx = (kRxRingSize - s->rx_count) >= 260u;
             const bool want_tx = s->tx_count > 0u;
             const uint32_t ier = (want_rx ? kIerErbi : 0u) | (want_tx ? kIerEtbei : 0u);
             kpi_IOLockUnlock(s->lock);
@@ -715,9 +743,10 @@ IOReturn bt_acquire_port(void *self, bool sleep) {
 
     s->acquired = true;
     s->is_bluetool = str_eq(pname, "BlueTool");
-    s->bt_cmd_len = 0u;
-    s->receiver = {};
-    s->sent = {};
+    /* The chip sends a packet without pausing. After this much silence a started one
+     * was cut short, and waiting for its end would swallow the replies to come. */
+    if (now_usec() - s->last_rx_us > 100000ULL) s->receiver = {};
+    rx_discard_locked(s);
     s->port_state |= kPdSAcquired;
     kpi_IOLockWakeup(s->lock, &s->state_chan, false);
     bt_wake_worker_locked(s);
@@ -738,11 +767,10 @@ IOReturn bt_release_port(void *self) {
     s->active = false;
     s->acquired = false;
     s->is_bluetool = false;
-    s->bt_cmd_len = 0u;
-    s->receiver = {};
-    s->sent = {};
-    s->port_state &= ~(kPdSAcquired | kPdSActive | kPdSTxBusy);
-    s->port_state |= (kPdSTxqEmpty | kPdSTxqLowWater);
+    s->port_state &= ~(kPdSAcquired | kPdSActive);
+    rx_discard_locked(s);
+    tx_discard_locked(s);
+    bt_wake_worker_locked(s);
     kpi_IOLockWakeup(s->lock, &s->state_chan, false);
     kpi_IOLockWakeup(s->lock, &s->rx_chan, false);
     kpi_IOLockWakeup(s->lock, &s->tx_chan, false);
@@ -843,28 +871,12 @@ IOReturn bt_execute_event(void *self, uint32_t event, uint32_t data) {
         break;
 
     case kPdETxqFlush:
-        s->sent = {};
-        s->tx_head = 0u;
-        s->tx_tail = 0u;
-        s->tx_count = 0u;
-        s->bt_cmd_len = 0u;
-        tx_update_state_locked(s);
+        tx_discard_locked(s);
         break;
 
     case kPdERxqFlush:
-        s->rx_head = 0u;
-        s->rx_tail = 0u;
-        s->rx_count = 0u;
-        s->receiver = {};
-        s->port_state |= kPdSRxqEmpty;
-        s->port_state &= ~(kPdSRxqFull | kPdSRxqHighWater);
-        /* Also drain hardware RX FIFO if not in BlueTool mode */
-        if (!s->is_bluetool) {
-            for (uint32_t i = 0; i < 64u; ++i) {
-                if ((s->uarta.rd32(kUartLsr) & kLsrDr) == 0u) break;
-                (void)s->uarta.rd32(kUartRbrThrDll);
-            }
-        }
+        (void)rx_pump_locked(s);
+        rx_discard_locked(s);
         break;
 
     case kPdEDataRate:
@@ -1013,11 +1025,13 @@ IOReturn bt_dequeue_event(void *self, uint32_t *event, uint32_t *data, bool slee
             return kIOReturnAborted;
         }
     }
+    const bool was_rx_throttled = (kRxRingSize - s->rx_count) < 260u;
     *event = kPdEValidDataByte;
     *data = s->rx_buf[s->rx_head];
     s->rx_head = (s->rx_head + 1u) % kRxRingSize;
     --s->rx_count;
     if (s->rx_count == 0u) s->port_state |= kPdSRxqEmpty;
+    if (was_rx_throttled && (kRxRingSize - s->rx_count) >= 260u) bt_wake_worker_locked(s);
     kpi_IOLockUnlock(s->lock);
     return kIOReturnSuccess;
 }
@@ -1096,6 +1110,7 @@ IOReturn bt_dequeue_data(void *self, uint8_t *buffer, uint32_t size, uint32_t *c
         }
     }
 
+    const bool was_rx_throttled = (kRxRingSize - s->rx_count) < 260u;
     uint32_t got = 0u;
     while (got < size && s->rx_count > 0u) {
         buffer[got++] = s->rx_buf[s->rx_head];
@@ -1108,6 +1123,7 @@ IOReturn bt_dequeue_data(void *self, uint8_t *buffer, uint32_t size, uint32_t *c
     } else if (s->rx_count < kRxRingSize) {
         s->port_state &= ~kPdSRxqFull;
     }
+    if (was_rx_throttled && (kRxRingSize - s->rx_count) >= 260u) bt_wake_worker_locked(s);
 
     *count = got;
     kpi_IOLockUnlock(s->lock);
@@ -1132,10 +1148,13 @@ void bt_bringup_thread(void *arg) {
          is_d0 ? "D0" : "C0", tel.board_rev);
 
     configure_pinctrl(s->pinctrl, is_d0);
-    power_cycle_cyw43455(s->gio);
-    uarta_set_baud(s->uarta, kBaudInit);
-
-    if (!upload_cyw43455_firmware(s->uarta, hcd)) {
+    bool fw_ok = false;
+    for (unsigned attempt = 0; attempt < 2u && !fw_ok; ++attempt) {
+        power_cycle_cyw43455(s->gio);
+        uarta_set_baud(s->uarta, kBaudInit);
+        fw_ok = upload_cyw43455_firmware(s->uarta, hcd);
+    }
+    if (!fw_ok) {
         klog("[pectin:bluetooth] CYW43455 bringup failed; BLTH serial port not registered\n");
         return;
     }

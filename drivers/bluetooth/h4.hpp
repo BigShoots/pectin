@@ -9,6 +9,8 @@ struct H4Data {
     uint16_t remaining;
     uint8_t header, low, type;
 
+    bool idle() const { return !remaining && !header; }
+
     bool consume(uint8_t b) {
         if (remaining) {
             --remaining;
@@ -34,6 +36,9 @@ struct H4Commands {
     H4Data data;
     uint8_t header, remaining;
     uint16_t opcode;
+
+    // The next byte starts a packet.
+    bool idle() const { return !remaining && !header && data.idle(); }
 
     bool chipQuery(uint8_t b) {
         if (remaining) return --remaining == 0 && opcode == 0xfc79;
@@ -63,6 +68,9 @@ struct H4Receive {
     uint8_t packet[3 + 255];
     uint16_t used;
     uint8_t passthrough;
+
+    // The next byte starts a packet.
+    bool idle() const { return !used && !passthrough && data.idle(); }
 
     template<class Write>
     void receive(uint8_t b, ChipReports &report, Write write) {
