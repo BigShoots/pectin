@@ -78,7 +78,7 @@ Up to [120 fps](https://github.com/Cosmo/pectin/commit/890c130) on a high refres
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Wi-Fi | Works¹ | WPA2-Personal and WPA3-Personal, from the macOS Wi-Fi menu. |
-| Bluetooth | Works | Turning it on can take several attempts. |
+| Bluetooth | Works | |
 | Gigabit Ethernet and SSH | Works | On all three boards. |
 
 ## Storage
