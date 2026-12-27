@@ -138,6 +138,50 @@ void test_scan_request() {
     CHECK(!read_wcl_scan_request({wire, sizeof(wire)}, request));
 }
 
+void test_named_scan() {
+    FirmwareScanChannels allowed{};
+    allowed.count = 3;
+    allowed.entries[0] = {primary_scan_chanspec(11, kChannel2Ghz), kChannel2Ghz | kChannelActive, 0};
+    allowed.entries[1] = {primary_scan_chanspec(36, kChannel5Ghz), kChannel5Ghz | kChannelActive, 0};
+    allowed.entries[2] = {primary_scan_chanspec(100, kChannel5Ghz), kChannel5Ghz | kChannelDfs, 0};
+    uint8_t wire[kWclScanRequestBytes]{};
+    uint16_t channels[kFirmwareScanChannelMax];
+    ByteView ssids[kEscanMaxSsids];
+    WclScanRequest request{};
+    EscanTarget target{};
+    const auto build = [&] {
+        return read_wcl_scan_request({wire, sizeof(wire)}, request) &&
+            build_scan_target(request, allowed, target, channels, ssids);
+    };
+    wire[4] = 1;
+    store_le32(wire + 0x40, 1);
+    CHECK(build() && !target.active && !target.ssid_count && target.channel_count == 3);
+
+    // The private address flag is set in every request from macOS. Radar channels stay in the scan.
+    store_le32(wire + 0x1c, sizeof(kSsid));
+    std::memcpy(wire + 0x20, kSsid, sizeof(kSsid));
+    CHECK(build() && target.active && target.ssid_count == 1 && target.channel_count == 3);
+    CHECK(ssids[0].count == sizeof(kSsid) && !std::memcmp(ssids[0].bytes, kSsid, sizeof(kSsid)));
+    CHECK(!request.ssid_count); // The access points it finds are not filtered by the list.
+    store_le32(wire + 0x54, 1);
+    store_le32(wire + 0x5c, 100);
+    store_le32(wire + 0x60, kChannel5Ghz | kChannel20Mhz);
+    CHECK(build() && target.active && target.channel_count == 1 && channels[0] == allowed.entries[2].chanspec);
+    store_le32(wire + 0x54, 0);
+
+    store_le32(wire + 0x40, 2);
+    CHECK(build() && !target.active && !target.ssid_count);
+    store_le32(wire + 0x40, 1);
+    store_le32(wire + 0x1318, 1);
+    store_le32(wire + 0x1320, 2);
+    CHECK(build() && !target.active && target.ssid_count == 1 && ssids[0].count == 2);
+    store_le32(wire + 0x1318, 0);
+    store_le32(wire + 0x1c, 32);
+    CHECK(build() && target.active && ssids[0].count == 32);
+    store_le32(wire + 0x1c, 33);
+    CHECK(!read_wcl_scan_request({wire, sizeof(wire)}, request));
+}
+
 void test_router_country() {
     const uint8_t ies[]{0, 1, 'n', 7, 6, 'D', 'E', ' ', 1, 13, 20};
     char code[3]{};
@@ -315,6 +359,7 @@ int main() {
     test_scan_request();
     test_router_country();
     test_targeted_firmware_scan();
+    test_named_scan();
     test_join_request();
     test_beacon_events();
     std::puts("PASS: firmware channel inventory, 26B131 channel filters, native WCL scan requests, WPA2/WPA3 join candidates, chip-to-WCL beacon translation and completion ordering");

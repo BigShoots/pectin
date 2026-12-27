@@ -145,30 +145,6 @@ void post_deauth(StationEndpoint &endpoint, uint16_t reason, const uint8_t *bssi
          kept, active, dfs, channels.country);
 }
 
-bool build_scan_target(const WclScanRequest &request, const FirmwareScanChannels &allowed, EscanTarget &target,
-                       uint16_t (&channels)[kFirmwareScanChannelMax], ByteView (&ssids)[kEscanMaxSsids]) noexcept {
-    if (request.channel_count > kEscanMaxChannels || request.ssid_count > kEscanMaxSsids) return false;
-    // Use passive scan for broadcast UI scans (and private-address scans) so all 36 channels
-    // including 5 GHz DFS channels are scanned without dropping DFS or leaking the real MAC.
-    target = {request.scan_type == 1 && !request.private_address && request.ssid_count > 0,
-              channels, 0, ssids, request.ssid_count};
-    for (unsigned index = 0; index < allowed.count; ++index) {
-        const auto channel = allowed.entries[index];
-        if (target.active && !(channel.flags & kChannelActive)) continue;
-        bool selected = !request.channel_count;
-        for (unsigned item = 0; item < request.channel_count && !selected; ++item) {
-            WclChannel requested{};
-            selected = request.channel_at(item, requested) &&
-                primary_scan_chanspec(requested.number, requested.flags) == channel.chanspec;
-        }
-        if (selected) channels[target.channel_count++] = channel.chanspec;
-    }
-    if (!target.channel_count) return false;
-    for (unsigned index = 0; index < request.ssid_count; ++index)
-        if (!request.ssid_at(index, ssids[index])) return false;
-    return true;
-}
-
 bool matches_scan(const ScanDelivery &delivery, const ScanBss &bss) noexcept {
     const auto &request = delivery.request;
     constexpr uint8_t broadcast[] = {255, 255, 255, 255, 255, 255};

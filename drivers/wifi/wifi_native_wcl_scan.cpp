@@ -4,6 +4,7 @@
 namespace pectin::wifi::native {
 namespace {
 
+constexpr unsigned kNameLength = 0x1c, kNameBytes = 0x20;
 constexpr unsigned kChannelCount = 0x54, kChannelFirst = 0x58, kChannelStride = 12;
 constexpr unsigned kSsidCount = 0x1318, kSsidFirst = 0x131c, kSsidStride = 56;
 constexpr unsigned kSsidMax = 10;
@@ -34,8 +35,10 @@ bool read_wcl_scan_request(ByteView wire, WclScanRequest &out) noexcept {
     if (!wire.bytes || wire.count != kWclScanRequestBytes) return false;
     const unsigned channels = load_le32(wire.bytes + kChannelCount);
     const unsigned ssids = load_le32(wire.bytes + kSsidCount);
-    if (channels > (kSsidCount - kChannelFirst) / kChannelStride || ssids > kSsidMax) return false;
+    const unsigned name = load_le32(wire.bytes + kNameLength);
+    if (channels > (kSsidCount - kChannelFirst) / kChannelStride || ssids > kSsidMax || name > 32) return false;
     WclScanRequest request{wire.bytes[4] != 0, load_le32(wire.bytes + 0x40), {}, channels, ssids,
+                           {wire.bytes + kNameBytes, name},
                            {wire.bytes + kChannelFirst, channels * kChannelStride},
                            {wire.bytes + kSsidFirst, ssids * kSsidStride}};
     copy_bytes(request.bssid, wire.bytes + 0x14, sizeof(request.bssid));
@@ -44,6 +47,30 @@ bool read_wcl_scan_request(ByteView wire, WclScanRequest &out) noexcept {
         if (!request.ssid_at(index, ssid)) return false;
     }
     out = request;
+    return true;
+}
+
+bool build_scan_target(const WclScanRequest &request, const FirmwareScanChannels &allowed, EscanTarget &target,
+                       uint16_t (&channels)[kFirmwareScanChannelMax], ByteView (&ssids)[kEscanMaxSsids]) noexcept {
+    if (request.channel_count > kEscanMaxChannels || request.ssid_count > kEscanMaxSsids) return false;
+    // A hidden network answers only when asked by name. Every other scan listens, so it reveals no names.
+    // The channels stay the same either way. The firmware decides where it may transmit.
+    const bool named = request.scan_type == 1 && request.name.count && !request.ssid_count;
+    target = {named, channels, 0, ssids, named ? 1 : request.ssid_count};
+    for (unsigned index = 0; index < allowed.count; ++index) {
+        const auto channel = allowed.entries[index];
+        bool selected = !request.channel_count;
+        for (unsigned item = 0; item < request.channel_count && !selected; ++item) {
+            WclChannel requested{};
+            selected = request.channel_at(item, requested) &&
+                primary_scan_chanspec(requested.number, requested.flags) == channel.chanspec;
+        }
+        if (selected) channels[target.channel_count++] = channel.chanspec;
+    }
+    if (!target.channel_count) return false;
+    if (named) ssids[0] = request.name;
+    for (unsigned index = 0; index < request.ssid_count; ++index)
+        if (!request.ssid_at(index, ssids[index])) return false;
     return true;
 }
 
