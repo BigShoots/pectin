@@ -27,10 +27,11 @@ ROSETTA = prepare.ROOT / "inputs/apple" / adapt.PACKAGE
 class Tests(unittest.TestCase):
     def universal_boot(self, root):
         boot = root / "BOOT"
-        boot.mkdir()
+        (boot / "overlays").mkdir(parents=True)
         (boot / "config.txt").write_bytes((prepare.ROOT / "config/config.txt").read_bytes())
         for name in ("armstub8-2712.bin", "bcm2712-rpi-500.dtb", "bcm2712-rpi-5-b.dtb",
-                     "bcm2712d0-rpi-5-b.dtb", "bcm2712-rpi-cm5-cm5io.dtb", "bcm2712-rpi-cm5l-cm5io.dtb"):
+                     "bcm2712d0-rpi-5-b.dtb", "bcm2712-rpi-cm5-cm5io.dtb", "bcm2712-rpi-cm5l-cm5io.dtb",
+                     "overlays/bcm2712d0.dtbo"):
             (boot / name).write_bytes(b"fixture")
         return boot
 
@@ -38,7 +39,7 @@ class Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             boot = self.universal_boot(Path(tmp))
             prepare.verify_boot_files(boot)
-            for tree in sorted(boot.glob("*.dtb")):
+            for tree in sorted(boot.rglob("*.dtb*")):
                 with self.subTest(tree=tree.name):
                     tree.unlink()
                     with self.assertRaisesRegex(ValueError, tree.name):

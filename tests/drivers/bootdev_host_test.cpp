@@ -139,6 +139,10 @@ int main(int argc, char **argv) {
     printf("[harness] recorded=%d\n", bootdev::has_recorded_root() ? 1 : 0);
     uint32_t charge = 0;
     if (bootdev::rtc_charge_microvolts(charge)) printf("[harness] rtc charge %u uV\n", charge);
+    for (uint32_t port = 0; port < 2; ++port) {
+        uint32_t request = 0;
+        if (bootdev::hdmi_audio_route(port, request)) printf("[harness] HDMI%u audio DREQ %u\n", port, request & 31u);
+    }
     char label[80] = {};
     if (OSDictionary *m = bootdev::copy_root_media_matching(label, sizeof label)) {
         (void)m;
