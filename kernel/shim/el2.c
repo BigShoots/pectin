@@ -41,6 +41,7 @@
 #define PECTIN_HVC_SPI_ROUTE       0x77770008ULL
 #define PECTIN_HVC_WAKE_SOURCE     0x77770009ULL
 #define PECTIN_HVC_WAKE_TAKE       0x7777000aULL
+#define PECTIN_HVC_WAKE_EARLY      0x7777000bULL
 #define PECTIN_HVC_CLASS_COUNTS    0x7777000cULL
 
 /* UART writes are synchronous while the trapped CPU waits. Stage 1 only
@@ -58,6 +59,7 @@ static volatile uint32_t g_online[MAX_CPUS];
 static volatile uint32_t g_gic_if[MAX_CPUS];      /* own GIC CPU interface bit (banked ITARGETSR0) */
 static LineSet g_wake_sources;                    /* shared interrupts that end a sleep */
 static uint32_t g_woken_by;                       /* the one that ended the last sleep, until taken */
+static volatile uint32_t g_early_wake;            /* one that came while macOS fell asleep, or 0 */
 
 static inline uint64_t read_cntpct(void);
 static inline uint64_t read_cntfrq(void);
@@ -397,12 +399,13 @@ static uint64_t suspend(TrapFrame *frame) {
     quiet_interrupts(gicd, g_wake_sources, enabled);
     /* Interrupts go to EL2, where PSTATE masks them, so they stay pending for the kernel. */
     __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(HCR_RW | HCR_IMO | HCR_FMO));
-    unsigned line = 0;
+    unsigned line = g_early_wake;
+    g_early_wake = 0;
     const uint32_t watchdog = pause_watchdog(power);
     /* The timer's event stream ends each WFE after about a millisecond. WFI would need the
      * CPU interface of the interrupt controller to let the wake source through. */
     __asm__ volatile("msr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
-    while (has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources)))
+    while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources)))
         __asm__ volatile("dsb sy\nwfe" ::: "memory");
     resume_watchdog(power, watchdog);
     restore_interrupts(gicd, enabled);
@@ -505,6 +508,9 @@ static void el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
             const int woke = g_woken_by && g_woken_by == (uint32_t)tf->x[1];
             if (woke) g_woken_by = 0;
             tf->x[0] = woke;
+        } else if (fid == PECTIN_HVC_WAKE_EARLY) {
+            g_early_wake = tf->x[2] ? (uint32_t)tf->x[1] : 0;
+            tf->x[0] = 0;
         } else
 #endif
         if (fid == PECTIN_HVC_SPI_ROUTE) {

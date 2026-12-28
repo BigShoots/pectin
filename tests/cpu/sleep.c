@@ -4,12 +4,13 @@
 #include "sleep.h"
 #include <stdint.h>
 
-enum { Cores = 4, WakeLine = 34, OtherLine = 50, Cycles = 200 };
+enum { Cores = 4, WakeLine = 34, OtherLine = 50, Usb0 = 160 + 31, Usb1 = 160 + 36, PowerKey = 276, Cycles = 200 };
 #define GIC   ((volatile uint32_t *)0x08000000)
 #define CLOCK ((volatile uint32_t *)0x09010000) // PL031: data, match, load, control, mask, raw, masked, clear
 #define POWER ((volatile uint32_t *)0x5f000000) // memory in place of the power manager
 #define WAKE_SOURCE 0x77770009ULL
 #define WAKE_TAKE   0x7777000aULL
+#define WAKE_EARLY  0x7777000bULL
 #define CONTEXT     0x1122334455667788ULL
 
 // Execution starts here, for every core and after every suspend.
@@ -18,6 +19,10 @@ __asm__(".section .entry,\"ax\"\n.global _start\n_start:\n"
         "add x2, x2, x3, lsl #12\nmov sp, x2\nb start\n"
         ".bss\n.balign 16\nstacks: .skip 4 * 4096\n.text\n");
 extern void _start(void);
+
+// Each ends one sleep while the clock is off and the others stay silent.
+static const unsigned lines[] = {Usb0, Usb1, PowerKey};
+enum { Lines = sizeof(lines) / sizeof(*lines) };
 
 static volatile uint32_t arrivals[Cores], stay_on[Cores], suspends;
 static volatile uint64_t suspended_at;
@@ -104,6 +109,10 @@ static void first_boot(void) {
     // Neither another interrupt nor a leftover software interrupt may wake.
     volatile uint8_t *targets = (volatile uint8_t *)GIC + 0x800;
     targets[WakeLine] = targets[OtherLine] = 1; // core 0, as the kernel routes them
+    for (unsigned i = 0; i < Lines; ++i) {
+        targets[lines[i]] = 1;
+        CHECK(hvc(WAKE_SOURCE, lines[i], 1, 0) == 0);
+    }
     GIC[0x100/4 + OtherLine/32] = 1u << (OtherLine % 32);
     GIC[0x200/4 + OtherLine/32] = 1u << (OtherLine % 32);
     GIC[0xf00/4] = 2u << 24 | 3;
@@ -132,10 +141,35 @@ void start(uint64_t context) {
     CHECK(POWER[WatchdogControl] == 0x5a000122 && POWER[WatchdogCountdown] == 0x5a0f0000);
     POWER[WatchdogCountdown] = 1;
     CHECK(hvc(WAKE_TAKE, OtherLine, 0, 0) == 0);
-    CHECK(hvc(WAKE_TAKE, WakeLine, 0, 0) == 1 && hvc(WAKE_TAKE, WakeLine, 0, 0) == 0);
+    if (suspends >= 2 && suspends < 2 + Lines) {
+        const unsigned line = lines[suspends - 2];
+        CHECK(hvc(WAKE_TAKE, WakeLine, 0, 0) == 0);
+        CHECK(hvc(WAKE_TAKE, line, 0, 0) == 1 && hvc(WAKE_TAKE, line, 0, 0) == 0);
+        CHECK(GIC[0x200/4 + line/32] & 1u << (line % 32)); // the event is left for the kernel
+        GIC[0x280/4 + line/32] = 1u << (line % 32);
+    } else if (suspends == 2 + Lines) { // ended by an early event, with no line pending
+        CHECK(hvc(WAKE_TAKE, Usb1, 0, 0) == 1 && hvc(WAKE_TAKE, Usb1, 0, 0) == 0);
+    } else {
+        CHECK(hvc(WAKE_TAKE, WakeLine, 0, 0) == 1 && hvc(WAKE_TAKE, WakeLine, 0, 0) == 0);
+    }
     CHECK(GIC[0x100/4 + OtherLine/32] == 1u << (OtherLine % 32)); // enabled as before
     CHECK(GIC[0x200/4 + OtherLine/32] & 1u << (OtherLine % 32));  // and not lost
     for (unsigned i = 1; i < Cores; ++i) turn_on(i);
+    if (suspends <= Lines) {
+        const unsigned line = lines[suspends - 1];
+        CLOCK[4] = 0;
+        GIC[0x200/4 + line/32] = 1u << (line % 32);
+        suspend();
+    }
+    if (suspends == 1 + Lines) {
+        CLOCK[4] = 0;
+        hvc(WAKE_EARLY, Usb1, 1, 0);
+        suspend();
+    }
+    // One that is taken back, as when macOS cancels a sleep, does not count.
+    hvc(WAKE_EARLY, Usb1, 1, 0);
+    hvc(WAKE_EARLY, 0, 0, 0);
+    CLOCK[4] = 1;
     // The alarm is still pending, so these end at once. They show that no stack is used up.
     if (suspends < Cycles) suspend();
     finish("PASS core off, suspend and wake", 0);
