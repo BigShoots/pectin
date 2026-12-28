@@ -603,7 +603,11 @@ def main():
     if uart_reg % 4 or uart_len != 16:
         raise ValueError("Invalid PL011 register layout")
     # A property's 32-byte name and its size precede the value.
-    serial_device = dt_offs["/device-tree/defaults/serial-device"][0] - 36
+    serial_value, serial_len = dt_offs["/device-tree/defaults/serial-device"]
+    serial_device = serial_value - 36
+    if serial_device < 0 or serial_device % 4 or serial_len != 4 or \
+            dt_blob[serial_device:serial_device + 14] != b"serial-device\0":
+        raise ValueError("Invalid serial-device property layout")
     off_fdt, length = dt_offs["/device-tree/chosen/firmware-fdt"]
     if off_fdt % 4 or dt_blob[off_fdt:off_fdt + length] != bytes(16):
         raise ValueError("Invalid firmware device tree reservation")
