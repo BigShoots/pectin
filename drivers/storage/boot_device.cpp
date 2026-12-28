@@ -59,6 +59,7 @@ struct State {
     fan::Config fan_config;
     led::Config act_led;
     bool usb_c_device;
+    bool dummy_audio;
     supply::Supply supply;
     sd::Queueing sd_queueing;
     header::Config ports;
@@ -446,6 +447,7 @@ const char *read_firmware_fdt() noexcept {
         g.fan_config=fan::discover(tree);
         g.act_led = led::discover(tree);
         g.usb_c_device = usb::port::enabled(tree);
+        g.dummy_audio = firmware::loads(tree.get("/chosen", "bootargs"), "snd_dummy");
         g.supply = supply::read(tree);
         g.sd_queueing = sd::discover(tree);
         const auto speed = tree.get("/axi/pcie@1000110000", "max-link-speed");
@@ -572,6 +574,7 @@ const fan::Config &cooling() noexcept { return g.fan_config; }
 const led::Config &activity_led() noexcept { return g.act_led; }
 
 bool usb_c_device() noexcept { return g.usb_c_device; }
+bool dummy_audio() noexcept { return g.dummy_audio; }
 
 const supply::Supply &power_supply() noexcept { return g.supply; }
 

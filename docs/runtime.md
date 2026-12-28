@@ -188,6 +188,16 @@ loader messages remain on UART. On hardware, check for text before and after
 the HDMI mode change, then verify the login screen and desktop. Repeat
 without `-v` to check the normal progress screen.
 
+### Sound without a monitor
+
+An HDMI output appears when a monitor that takes sound is connected, and disappears when it is unplugged. Both ports work, one at a time: with two monitors, the sound stays with the one that has it and moves to the other when that one is unplugged. For apps that need an output at all times, `snd-dummy` in `BOOT/cmdline.txt` adds one named Dummy, which plays nothing. macOS prefers a monitor over it.
+
+As on Raspberry Pi OS, `snd-dummy` is a module in the `modules-load` list. New installations have it on, and removing it turns Dummy off. On an existing drive, add it to the list:
+
+```text
+modules-load=dwc2,g_ether,snd-dummy
+```
+
 ### Checking the boot display
 
 When upgrading an existing BOOT partition, keep `framebuffer_depth=32` and `framebuffer_ignore_alpha=1` from [config.txt](../config/config.txt). These [firmware settings](https://www.raspberrypi.com/documentation/computers/legacy_config_txt.html#framebuffer_depth) double the framebuffer size compared with 16-bit pixels. On a Pi 500+ at 1920×1080, the [mailbox](https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface) reported 32-bit pixels with only 3840 bytes per row. Stage 1 and the driver check the pitch and allocation before writing.

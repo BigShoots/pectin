@@ -64,5 +64,5 @@ pciex1_reset=0
 #dtparam=sd_cqe=2
 
 # USB-C port | Network connection to a computer. See docs/usb-c.md.
-# Also needs modules-load=dwc2,g_ether in cmdline.txt. Comment this out to use the port for power only.
+# Also needs dwc2 and g_ether after modules-load= in cmdline.txt. Comment this out to use the port for power only.
 dtoverlay=dwc2,dr_mode=peripheral

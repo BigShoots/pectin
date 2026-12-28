@@ -297,7 +297,7 @@ class Tests(unittest.TestCase):
                 roots.add(root)
                 self.assertEqual((work / "boot/config.txt").read_bytes(), config)
                 self.assertEqual((work / "boot/cmdline.txt").read_text(),
-                                 f"console=serial0,115200 quiet root=PARTUUID={str(root).upper()} modules-load=dwc2,g_ether\n")
+                                 f"console=serial0,115200 quiet root=PARTUUID={str(root).upper()} modules-load=dwc2,g_ether,snd-dummy\n")
                 self.assertTrue((work / "boot/.metadata_never_index").is_file())
             self.assertEqual(len(roots), 2)
             self.assertFalse((runtime / "BOOT/cmdline.txt").exists())
@@ -534,7 +534,7 @@ class Tests(unittest.TestCase):
         cmd_tpl = (prepare.ROOT / "config/cmdline.txt").read_text()
         cfg_tpl = (prepare.ROOT / "config/config.txt").read_text()
 
-        gadget = " modules-load=dwc2,g_ether"
+        gadget = " modules-load=dwc2,g_ether,snd-dummy"
         cases = [
             ("logo", "brief", f"console=serial0,115200 quiet root=PARTUUID={uid}{gadget}\n"),
             ("logo", "verbose", f"console=serial0,115200 root=PARTUUID={uid}{gadget}\n"),

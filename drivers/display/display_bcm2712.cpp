@@ -1093,10 +1093,11 @@ enum class ModeChange { Runtime, Boot, AdoptStage1, Hotplug };
 // These run once the request is accepted, right before the old output stops.
 // The old picture has another row length and would show as noise at the new size.
 void before_primary_mode() noexcept {
-    hdmi_audio::invalidate_link();
+    hdmi_audio::invalidate_link(g_primary.port);
     if (g_primary.clear_bytes) g_kms_fb0.clear(g_primary.clear_bytes);
 }
 void before_secondary_mode() noexcept {
+    hdmi_audio::invalidate_link(g_secondary.port);
     if (g_secondary.clear_bytes) g_kms_fb1.clear(g_secondary.clear_bytes);
 }
 
@@ -1329,8 +1330,9 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &requested,
     }
     // A single-display hotplug still has the outgoing EDID here. Its caller
     // reconnects audio only after publishing the newly acquired bytes.
-    if (change == ModeChange::Runtime && !d.secondary && d.has_edid) {
-        hdmi_audio::reconnect_sink(d.port, d.edid_raw, d.edid_len);
+    if (change == ModeChange::Runtime && d.has_edid && __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) != 0u &&
+        (d.secondary || !g_addon_holds)) {
+        hdmi_audio::reconnect_sink(d.port, d.edid_raw, d.edid_len, d.edid_mode.monitor_name);
     }
     return true;
 }
@@ -3067,11 +3069,14 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
             kpi_OSObject_release(reinterpret_cast<const OSObject *>(fb));
         }
     }
+    if (g_hvs.valid()) hdmi_audio::select_port(g_primary.port, g_hvs.rd32(0) & 0xff);
     /* Share the boot EDID before the hot-plug thread starts owning the DDC bus. */
-    if (!g_primary.blocked() && g_primary.fb_is_firmware && g_primary.has_edid && edid_src[0] == 'd' &&
-        g_hvs.valid() && hdmi_audio::enabled()) {
-        hdmi_audio::capture_boot_sink(ddc_port, g_primary.edid_raw, g_primary.edid_len, g_hvs.rd32(0) & 0xff,
-                                      g_primary.edid_mode.monitor_name);
+    if (!g_primary.blocked() && g_primary.fb_is_firmware && g_primary.has_edid && edid_src[0] == 'd') {
+        hdmi_audio::capture_boot_sink(g_primary.edid_raw, g_primary.edid_len, g_primary.edid_mode.monitor_name);
+    }
+    if (dual_displays_published() && g_secondary.has_edid) {
+        hdmi_audio::reconnect_sink(g_secondary.port, g_secondary.edid_raw, g_secondary.edid_len,
+                                   g_secondary.edid_mode.monitor_name);
     }
     /* From here on the display follows the monitor (HDMI hot-plug). */
     if (g_primary.mfb_instance) {
@@ -4094,7 +4099,7 @@ bool hp_probe(hotplug::EdidId &id, uint32_t &port, uint32_t st_out[2]) noexcept 
 }
 
 [[gnu::cold, clang::minsize]] void hp_set_connection(uint64_t state) noexcept {
-    if (state == 0u) hdmi_audio::invalidate_link();
+    if (state == 0u) hdmi_audio::remove_sink(g_primary.port);
     __atomic_store_n(&g_primary.digital_out_state, state, __ATOMIC_RELEASE);
     if (g_primary.mfb_instance) {
         kpi_IORegistryEntry_setPropBool(static_cast<IOService *>(g_primary.mfb_instance), "PectinDisplayConnected", state != 0u);
@@ -4106,7 +4111,7 @@ bool hp_probe(hotplug::EdidId &id, uint32_t &port, uint32_t st_out[2]) noexcept 
 [[gnu::cold, clang::minsize]] bool hold_for_addon() noexcept {
     if (!addon_watching()) return false;
     klog("[pectin:hotplug] no monitor, but an add-on shows the desktop: staying connected\n");
-    hdmi_audio::invalidate_link();
+    hdmi_audio::remove_sink(g_primary.port);
     __atomic_store_n(&g_addon_holds, true, __ATOMIC_RELEASE);
     return true;
 }
@@ -4285,7 +4290,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
         kpi_IOSleep(1000u);
     }
     if (realloc) {
-        hdmi_audio::invalidate_link();
+        hdmi_audio::invalidate_link(g_primary.port);
         bool kms_ok = false;
         if (hdmi_kms::is_supported() && mode.timing_count > 0u) {
             if (port_switched && !dual_displays_published()) {
@@ -4416,7 +4421,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     klog("[pectin:hotplug] display %ux%u ready: %u modes (ids %u..), %s, %s\n", g_primary.fb.width, g_primary.fb.height, g_primary.mode_count,
          g_primary.timing_id_base, realloc ? "new firmware framebuffer" : "framebuffer kept",
          rebuild ? "EDID and modes republished" : "same monitor, modes kept");
-    if (g_primary.fb_is_firmware) hdmi_audio::reconnect_sink(port, raw, len);
+    if (g_primary.fb_is_firmware) hdmi_audio::reconnect_sink(port, raw, len, mode.monitor_name);
     /* a callout only when macOS has something to re-read: the state or the modes changed */
     if (rebuild || !was_connected) hp_set_connection(1u);
     return true;
@@ -4486,6 +4491,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
             }
             kpi_IOLockUnlock(d.fb_lock);
             publish_mode_properties(d, service);
+            hdmi_audio::reconnect_sink(d.port, raw, len, mode.monitor_name); // The extension lists the sound formats.
             admission.finish();
             send_hotplug(d, 1u);
             return;
@@ -4499,7 +4505,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
         hdmi_kms::receiver_detached(d.port);
         __atomic_store_n(&d.digital_out_state, 0u, __ATOMIC_RELEASE);
         kpi_IORegistryEntry_setPropBool(service, "PectinDisplayConnected", false);
-        if (!d.secondary) hdmi_audio::invalidate_link();
+        hdmi_audio::remove_sink(d.port);
         send_hotplug(d, 0u);
         if (event == hotplug::Event::kDisconnect) return;
         if (held) {
@@ -4591,7 +4597,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     publish_mode_properties(d, service);
     __atomic_store_n(&d.digital_out_state, 1u, __ATOMIC_RELEASE);
     kpi_IORegistryEntry_setPropBool(service, "PectinDisplayConnected", true);
-    if (!d.secondary) hdmi_audio::reconnect_sink(d.port, raw, len);
+    hdmi_audio::reconnect_sink(d.port, raw, len, mode.monitor_name);
     if (!d.secondary) g_edid_from_ddc = true;
     monitor.connected(incoming_id);
     admission.finish();

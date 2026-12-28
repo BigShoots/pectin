@@ -319,8 +319,6 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOAudioDevice_start", "__ZN13IOAudioDevice5startEP9IOService"),
     ("kpi_IOAudioDevice_init", "__ZN13IOAudioDevice4initEP12OSDictionary"),
     ("kpi_IOAudioDevice_initHardware", "__ZN13IOAudioDevice12initHardwareEP9IOService"),
-    ("kpi_IOAudioDevice_getPowerState", "__ZN13IOAudioDevice13getPowerStateEv"),
-    ("kpi_IOAudioDevice_getPendingPowerState", "__ZN13IOAudioDevice20getPendingPowerStateEv"),
     ("kpi_IOAudioDevice_setDeviceName", "__ZN13IOAudioDevice13setDeviceNameEPKc"),
     ("kpi_IOAudioDevice_setManufacturerName", "__ZN13IOAudioDevice19setManufacturerNameEPKc"),
     ("kpi_IOAudioDevice_setDeviceModelName", "__ZN13IOAudioDevice18setDeviceModelNameEPKc"),
@@ -332,7 +330,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOWorkLoop_addEventSource", "__ZN10IOWorkLoop14addEventSourceEP13IOEventSource"),
     ("kpi_IOWorkLoop_removeEventSource", "__ZN10IOWorkLoop17removeEventSourceEP13IOEventSource"),
     ("kpi_IOAudioEngine_ctor", "__ZN13IOAudioEngineC2EPK11OSMetaClass"),
-    ("kpi_IOAudioEngine_dtor", "__ZN13IOAudioEngineD1Ev"),
+    ("kpi_IOAudioEngine_dtor", "__ZN13IOAudioEngineD2Ev"),
     ("kpi_IOAudioEngine_free", "__ZN13IOAudioEngine4freeEv"),
     ("kpi_IOAudioEngine_init", "__ZN13IOAudioEngine4initEP12OSDictionary"),
     ("kpi_IOAudioEngine_initHardware", "__ZN13IOAudioEngine12initHardwareEP9IOService"),
@@ -579,6 +577,16 @@ def check_sysctls(raw, symbols, spans, sysctls):
     return addresses
 
 
+def check_code(raw, spans, name, address):
+    """Clang fills functions that must not run, such as the D1 destructor of an abstract class, with a trap."""
+    offset = file_offset_for(spans, address)
+    if offset is None:
+        return
+    first, second = struct.unpack_from("<2I", raw, offset)
+    if (second if first == 0xd503245f else first) == 0xd4200020:  # bti c, brk #1
+        raise ValueError(f"{name}: {address:#x} is a trap")
+
+
 def link_addresses(path):
     if path is None:
         # Distinct dummy addresses keep the compile-only link useful.
@@ -590,6 +598,8 @@ def link_addresses(path):
     addresses = {name: symbols[export] for name, export in REQUIRED_KPIS}
     check_tables(raw, symbols, PROFILE["tables"])
     spans = segments_of(raw)
+    for name, export in REQUIRED_KPIS:
+        check_code(raw, spans, export, addresses[name])
     for name, (segment, value) in PROFILE["private"].items():
         address = int(value, 16)
         if not any(label == segment and begin <= address < end for label, begin, end, _ in spans):

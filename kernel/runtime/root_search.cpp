@@ -6,6 +6,7 @@
 #include "boot_device.hpp"
 #include "cam_rp1_csi.hpp"
 #include "display_bcm2712.hpp"
+#include "dummy_audio.hpp"
 #include "eth_rp1_macb.hpp"
 #include "fan_rp1.hpp"
 #include "header.hpp"
@@ -159,6 +160,7 @@ void finish_search(bool selected) {
     if (!selected) return;
 
     panic_log::publish();
+    dummy_audio::register_device();
     hdmi_audio::register_device();
     cam::init();
     usb::port::start();

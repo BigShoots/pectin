@@ -9,11 +9,11 @@ It works between a Pi 500+ and a Mac without further setup, at about 300 Mbit/s 
 New installations have it on. It needs both lines, as on Raspberry Pi OS:
 
 - At the end of `BOOT/config.txt`: `dtoverlay=dwc2,dr_mode=peripheral`
-- In `BOOT/cmdline.txt`, on the same line as the other options: `modules-load=dwc2,g_ether`
+- In `BOOT/cmdline.txt`, on the same line as the other options: `modules-load=dwc2,g_ether`. Other modules can follow, such as `snd-dummy`.
 
 For an existing installation, [mount BOOT](runtime.md#maintaining-the-boot-volume), add both and copy `overlays/dwc2.dtbo` from the [runtime](runtime.md#device-trees) to `BOOT/overlays/`. Unmount BOOT and restart.
 
-To use the port for power only, remove `modules-load=dwc2,g_ether`. Other modules, such as `g_serial`, and connecting USB devices to this port aren’t supported.
+To use the port for power only, remove `dwc2,g_ether` from `modules-load`. Other USB modules, such as `g_serial`, and connecting USB devices to this port aren’t supported.
 
 ## Power
 

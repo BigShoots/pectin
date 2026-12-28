@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace pectin;
@@ -28,15 +29,16 @@ int main(int argc, char **argv) {
     const auto network = [](const char *arguments) {
         const auto size = static_cast<uint32_t>(strlen(arguments) + 1);
         std::vector<uint8_t> bytes(arguments, arguments + size); // On the heap, so that reading too far is caught
-        const bool found = usb::port::loads({bytes.data(), size}, "g_ether");
-        assert(usb::port::loads({bytes.data(), size - 1}, "g_ether") == found);
+        const bool found = firmware::loads({bytes.data(), size}, "g_ether");
+        assert(firmware::loads({bytes.data(), size - 1}, "g_ether") == found);
         return found;
     };
     for (const auto *on : {"modules-load=g_ether", "modules-load=dwc2,g_ether", "modules-load=g_ether,dwc2",
                            "modules_load=dwc2,g_ether", "modules-load=dwc2,g_ether quiet root=PARTUUID=x",
                            "console=serial0,115200 quiet root=PARTUUID=x modules-load=dwc2,g_ether\n",
                            "modules-load=dwc2 modules-load=g_ether", "modules-load=g_ether modules-load=g_serial",
-                           "modules-load=dwc2,,g_ether"})
+                           "modules-load=dwc2,,g_ether", "modules-load=dwc2,g-ether",
+                           "modules-load=dwc2,g_ether,snd-dummy"})
         assert(network(on));
     for (const auto *off : {"", " ", "quiet", "g_ether", "modules-load=", "modules-load", "modules-load=dwc2",
                             "modules-load=dwc2,g_serial", "modules-load=dwc2,g_mass_storage", "modules-load=g_cdc",
@@ -45,7 +47,14 @@ int main(int argc, char **argv) {
                             "rd.modules-load=g_ether", "xmodules-load=g_ether", "modules-loads=g_ether",
                             "g_ether.dev_addr=1,g_ether", "a,modules-load=g_ether"})
         assert(!network(off));
-    assert(!usb::port::loads({}, "g_ether"));
+    assert(!firmware::loads({}, "g_ether"));
+    const auto dummy = [](const std::string &line) {
+        return firmware::loads({reinterpret_cast<const uint8_t *>(line.c_str()), static_cast<uint32_t>(line.size() + 1)},
+                               "snd_dummy");
+    };
+    assert(dummy("modules-load=snd-dummy") && dummy("modules_load=snd_dummy") && dummy("quiet modules-load=dwc2,g_ether,snd-dummy"));
+    assert(dummy("modules-load=dwc2,g_ether modules-load=snd-dummy\n"));
+    assert(!dummy("modules-load=dwc2,g_ether") && !dummy("snd-dummy") && !dummy("modules-load=snd-dummy2"));
 
     const uint8_t board[6]{0xd8, 0x3a, 0xdd, 0x01, 0x02, 0x03};
     uint8_t device[6], host[6];
