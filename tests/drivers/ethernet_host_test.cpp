@@ -35,6 +35,12 @@ static void rings() {
     assert(fences == 2 && next == 1);
     assert(R::transmit(ring, 511, fragments, 1, [] {}) == 0);
     assert(ring[511].status == 0x40008064);
+    for (unsigned head = 0; head < 512; head++) {
+        constexpr uint32_t base = 0xf0040000;
+        assert(!R::stopped_early(base + head * 16, base, head));
+        assert(R::stopped_early(base + ((head + 511) % 512) * 16, base, head));
+    }
+    assert(!R::stopped_early(0xf0042000, 0xf0040000, 0));   // just past the last slot
     assert(Received{0xc040}.complete() && Received{0xc040}.bytes() == 64);
     assert(!Received{0x8040}.complete() && !Received{0x4040}.complete());
 }

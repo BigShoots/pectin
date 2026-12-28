@@ -37,6 +37,11 @@ struct Ring {
         return tx_owned | (slot == mask ? tx_wrap : 0);
     }
 
+    // next is the descriptor the idle transmitter reads after its next start.
+    static constexpr bool stopped_early(uint32_t next, uint32_t base, unsigned head) noexcept {
+        return ((next - base) / sizeof(Descriptor) & mask) != head;
+    }
+
     template<class Fence>
     static void receive(Descriptor *ring, unsigned slot, uint64_t address, Fence store) noexcept {
         auto &d = ring[slot];
