@@ -11,11 +11,11 @@ constexpr unsigned slots = 32;
 enum Register : uint32_t {
     config = 0x208, control = 0x20c, status = 0x210, status_enable = 0x214, signal_enable = 0x218,
     coalescing = 0x21c, list_low = 0x220, list_high = 0x224, doorbell = 0x228, completed = 0x22c,
-    poll_timer = 0x240, card_address = 0x244, error_task = 0x254
+    poll_timer = 0x240, card_address = 0x244, reply_errors = 0x250, error_task = 0x254, last_reply = 0x25c
 };
 constexpr uint32_t enabled = 1, wide_tasks = 0x100, direct_commands = 0x1000;    // config
 constexpr uint32_t halted = 1, clear_all = 0x100;                               // control
-constexpr uint32_t task_done = 2, failures = 0x34;                              // status
+constexpr uint32_t task_done = 2, reported = 4, failures = 0x34;                // status
 
 // The controller's own registers, as far as the queue needs them.
 constexpr uint32_t host_control = 0x28, status_mask = 0x34, signal_mask = 0x38;
@@ -77,19 +77,32 @@ void listen(IO &io, uint32_t others) noexcept {
     io.wr32(signal_mask, queue_event | error_events | others);
 }
 
-// Back to the events of single commands.
+// The errors in the card's last reply to the controller, if they are what it
+// stopped for. All of them if the reply doesn't tell.
 template<class IO>
-void unlisten(IO &io, uint32_t others) noexcept {
+uint32_t errors(IO &io, uint32_t queue) noexcept {
+    if (!(queue & reported)) return 0;
+    const auto seen = io.rd32(last_reply) & io.rd32(reply_errors);
+    return seen ? seen : ~0u;
+}
+
+// Back to the events of single commands. Returns errors that the card has
+// reported and nobody has seen yet.
+template<class IO>
+[[nodiscard]] uint32_t unlisten(IO &io, uint32_t others) noexcept {
     io.wr32(signal_mask, others);
     io.wr32(signal_enable, 0);
+    const auto unseen = errors(io, io.rd32(status));
     io.wr32(status, ~0u);
     io.wr32(command::interrupt, ~others);
     io.wr32(status_mask, ~0u);
+    return unseen;
 }
 
 struct Event {
     uint32_t done;
     bool failed;
+    uint32_t errors;    // from the card
 };
 
 // Acknowledge what the queue reports, in the interrupt handler. When something
@@ -101,6 +114,7 @@ Event acknowledge(IO &io, uint32_t raised) noexcept {
     raised &= queue_event | error_events;
     if (raised) io.wr32(command::interrupt, raised);
     const auto queue = io.rd32(status);
+    const auto reports = errors(io, queue);
     if (queue) io.wr32(status, queue);
     uint32_t done = 0;
     if (queue & task_done) {
@@ -108,7 +122,7 @@ Event acknowledge(IO &io, uint32_t raised) noexcept {
         io.wr32(completed, done);
     }
     const bool failed = raised & error_events || queue & failures;
-    return {failed ? 0 : done, failed};
+    return {failed ? 0 : done, failed, reports};
 }
 
 // Let the controller finish its command, so that the driver can send its own.
@@ -118,12 +132,15 @@ bool halt(IO &io, Host &host, uint64_t limit) noexcept {
     return host.wait(limit, [&] { return io.rd32(control) & halted; });
 }
 
-// The card accepts commands and has finished writing.
+// The card accepts commands and has finished writing. `status` collects what
+// it reports on the way, as it reports an error only once.
 template<class Host>
-bool settled(Host &host, uint64_t limit) noexcept {
+bool settled(Host &host, uint64_t limit, uint32_t *status = nullptr) noexcept {
     return host.wait(limit, [&] {
         uint32_t reply[4]{};
-        return host.command(13, host.address(), command::short_reply, reply) && (reply[0] & 0x1f00) == 0x900;
+        const bool answers = host.command(13, host.address(), command::short_reply, reply);
+        if (status) *status |= reply[0];
+        return answers && (reply[0] & 0x1f00) == 0x900;
     });
 }
 
@@ -145,17 +162,24 @@ void abandon(IO &io, Host &host) noexcept {
 }
 
 // Drop every task, in the card too. Returns whether the card answers again.
+// `status` collects its replies.
 template<class IO, class Host>
-bool abort(IO &io, Host &host) noexcept {
+bool abort(IO &io, Host &host, uint32_t *status = nullptr) noexcept {
+    const auto send = [&](unsigned index, uint32_t parameter) {
+        uint32_t reply[4]{};
+        const bool ok = host.command(index, parameter, command::busy_reply, reply);
+        if (status) *status |= reply[0];
+        return ok;
+    };
     constexpr uint32_t abort_all = 1;
     if (!halt(io, host, 500000)) io.wr32(control, 0);
     host.single();
     host.reset();
-    (void)host.command(12, 0, command::busy_reply, nullptr);
-    const bool idle = settled(host, command::block_timeout);
-    const bool dropped = idle && host.command(43, abort_all, command::busy_reply, nullptr);
+    (void)send(12, 0);
+    const bool idle = settled(host, command::block_timeout, status);
+    const bool dropped = idle && send(43, abort_all);
     disable(io, host);
-    return dropped && settled(host, command::block_timeout);
+    return dropped && settled(host, command::block_timeout, status);
 }
 
 } // namespace pectin::sdhci::cq

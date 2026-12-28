@@ -67,6 +67,8 @@ To speed up microSD cards marked “A2” from any maker, uncomment `dtparam=sd_
 
 After a queue error, Pectin repeats the unfinished requests one by one and doesn’t queue again until the next restart, so that a failing card stays usable. Raspberry Pi OS turns queueing back on.
 
+Queueing cards also use their write cache. **Without power, writes from the last moments can be lost.** Pectin empties the cache when macOS asks for data to be saved, and before an eject, a shutdown or a restart. If the card can’t confirm that finished writes are saved, the disk goes offline. macOS stops if it was the startup disk.
+
 ### Settings in the startup EEPROM
 
 macOS shows the version of the Raspberry Pi bootloader in System Information. Its current settings are in the `bootloader-config` property of `IODeviceTree:/chosen`, where anyone can read them. Raspberry Pi OS exposes them through its device tree too. Pectin asks the firmware once during startup, because the settings only change with a restart. A program doesn’t get access to the firmware this way. The firmware’s answer ends after 1,023 characters, so don’t use one of 1,000 or more to write settings back.

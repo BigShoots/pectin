@@ -1,5 +1,5 @@
 #pragma once
-#include "extension.hpp"
+#include "cache.hpp"
 #include "queue.hpp"
 #include <algorithm>
 #include <atomic>
@@ -7,6 +7,8 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <set>
+#include <utility>
 #include <vector>
 
 // A card and its controller at register level, and the driver's side of the
@@ -38,7 +40,13 @@ struct Machine {
     uint32_t inside = 0;                    // tasks the card still knows
     bool queue_mode = false, removed = false;
     uint8_t general[2 * card::page]{}, power[card::page]{}, performance[card::page]{};
-    std::vector<uint8_t> media;
+    std::vector<uint8_t> media, flash;      // as the card reads it, and what survives without power
+    std::set<uint64_t> unsaved;             // sectors in the cache alone
+    uint32_t report = 0;                    // errors for the next reply
+    uint32_t seen = 0;                      // the controller's copy of a reply
+    uint64_t busy_until = 0;                // with a flush
+    unsigned flushes = 0, cuts = 0;
+    bool notified = false, slow = false;
 
     // Faults
     uint32_t stuck = 0;                     // slots that never finish
@@ -46,10 +54,41 @@ struct Machine {
     uint32_t error = 0x00200000;            // data CRC
     bool deaf = false;                      // stops answering when the error happens
     bool halts = true, aborts = true, leaves = true;
+    bool caches = true;                     // turns its cache on when asked
+    bool flush_ends = true;
+    unsigned flush_misses = 0;              // so many flushes never reach the card
+    bool only_fast = false;                 // but all do at a low speed
+    uint64_t flush_time = 0;
+    uint32_t flush_error = 0;               // reported once after a flush
+    unsigned late_index = 0;                // the command whose reply brings `late_error`
+    uint32_t late_error = 0;
+    bool late_halt = false;                 // or it comes just when the queue halts
+    bool damages = false;                   // and that reply is hard to read
     unsigned most_reads = 0, most_writes = 0, finished = 0, last_slot = 0;
     bool out_of_order = false;
 
-    explicit Machine(unsigned sectors = 8192) : media(size_t(sectors) * sector) {
+    void save() {
+        for (const auto s : unsaved) memcpy(&flash[s * sector], &media[s * sector], sector);
+        unsaved.clear();
+    }
+    void store(uint64_t lba, uint32_t blocks) {
+        for (; blocks--; ++lba) unsaved.insert(lba);
+        if (!performance[card::cache_enable]) save();
+    }
+    // Without power, the card forgets its settings, tasks and cache.
+    void cut() {
+        std::lock_guard lock(mutex);
+        ++cuts;
+        for (const auto s : unsaved) memcpy(&media[s * sector], &flash[s * sector], sector);
+        unsaved.clear();
+        busy_until = 0;
+        queue_mode = deaf = deaf_after = notified = false;
+        inside = 0;
+        performance[card::queue_enable] = performance[card::cache_enable] = 0;
+        power[card::power_status] = 0x10;
+    }
+
+    explicit Machine(unsigned sectors = 8192) : media(size_t(sectors) * sector), flash(media.size()) {
         const auto put = [&](unsigned at, uint32_t v, unsigned n) { while (n--) general[at++] = uint8_t(v), v >>= 8; };
         put(2, 112, 2);
         general[4] = 2;
@@ -91,6 +130,8 @@ struct Machine {
         case cq::status: return queue_status & status_enable;
         case cq::completed: return completed;
         case cq::error_task: return 0;
+        case cq::reply_errors: return 0xfdf9a080;
+        case cq::last_reply: return seen;
         default: assert(!"register"); return 0;
         }
     }
@@ -119,6 +160,7 @@ struct Machine {
             }
             break;
         case cq::control:
+            if (v & cq::halted && !(control & cq::halted) && late_halt) refuse(late_error);
             control = v & cq::halted && !halts ? control : v & cq::halted;
             assert(!(v & cq::clear_all) || control & cq::halted || !halts);
             if (v & cq::clear_all && control & cq::halted)
@@ -140,12 +182,40 @@ struct Machine {
 
     bool answers() const { return !removed && !deaf; }
 
+    // The controller stops, as the card's reply has errors.
+    void refuse(uint32_t errors) {
+        std::lock_guard lock(mutex);
+        seen = 0x900 | errors;
+        queue_status |= cq::reported;
+    }
+
+    bool busy() {
+        std::lock_guard lock(mutex);
+        if (busy_until && time >= busy_until) busy_until = 0, flushed();
+        return busy_until && !removed;
+    }
+    void flushed() {
+        if (flush_ends) performance[card::cache_flush] = 0;
+        report |= flush_error;
+        if (flush_ends && !flush_error) save();
+        flush_error = 0;
+    }
+
     void run(uint32_t v) {
         const unsigned index = v >> 24 & 63;
         // Single commands wait until the queue is halted.
         assert(!(config & cq::enabled) || control & cq::halted || !halts);
         if (!answers()) { raised |= 0x00010000; return; }   // no response
-        response = 0x900;
+        assert(!notified || index == 13 || index == 48);    // nothing else until the next start
+        const bool working = busy();
+        assert(!working || index == 13);                    // anything else could interrupt the flush
+        response = (working ? 0xe00 : 0x900) | report;
+        report = 0;
+        if (index == late_index) {
+            response |= late_error;
+            late_index = 0;
+            if (damages) { raised |= 0x00020000; return; }
+        }
         raised |= command::complete;
         switch (index) {
         case 12: raised |= command::finished; break;
@@ -186,7 +256,23 @@ struct Machine {
 
     virtual void changed(uint8_t *set, unsigned offset, uint8_t value) {
         set[offset] = value;
+        if (set == performance && offset == card::cache_enable) {
+            assert(!queue_mode && (value || unsaved.empty()));
+            if (!caches) set[offset] = 0;
+        }
+        if (set == performance && offset == card::cache_flush) {
+            assert(value == 1 && performance[card::cache_enable] && !inside);
+            ++flushes;
+            if (flush_time) busy_until = time + flush_time;
+            else flushed();
+        }
+        if (set == power) {
+            assert(offset == card::power_setting && value == 1 && unsaved.empty());
+            power[card::power_status] |= 1;
+            notified = true;
+        }
         if (set == performance && offset == card::queue_enable) {
+            assert(!value || performance[card::cache_enable]);
             if (!value && !leaves) { set[offset] = 1; return; }
             assert(value || !inside);
             queue_mode = value;
@@ -194,7 +280,14 @@ struct Machine {
     }
 
     void written() {
-        changed(registers(), argument >> 9 & 511, output[0]);
+        const unsigned offset = argument >> 9 & 511;
+        if (registers() == performance && offset == card::cache_flush && flush_misses && !(only_fast && slow)) {
+            --flush_misses;
+            raised |= 0x00200000;
+            return;
+        }
+        changed(registers(), offset, output[0]);
+        if (busy_until) return;             // the controller gives up first
         raised |= command::finished;
     }
 
@@ -248,6 +341,7 @@ struct Machine {
             if (p->control & 2) break;
         }
         assert(!left);
+        if (t.write) store(t.lba, t.blocks);
         t.active = false;
         inside &= ~(1u << slot);
         completed |= 1u << slot;
@@ -269,13 +363,21 @@ struct Host {
     Machine &m;
     uint32_t address() const { return 0x12340000; }
     void reset() { std::lock_guard lock(m.mutex); m.raised = 0; m.input.clear(); }
-    bool available(unsigned) { return true; }
+    bool available(unsigned mask) {
+        if (mask & 2 && m.busy()) m.time += 500000;
+        return !(mask & 2 && m.busy());
+    }
     void inhibited(unsigned) {}
     void busy_expired(unsigned) {}
     void recover() { reset(); }
     uint32_t poll(command::Event event, uint64_t budget, unsigned) {
         const auto now = m.rd32(command::interrupt);
         if (now & (event | command::error)) return now;
+        if (event == command::finished && m.busy_until && m.busy_until <= m.time + budget) {
+            m.time = m.busy_until;
+            (void)m.busy();
+            return event;
+        }
         m.time += budget;
         return 0;
     }
@@ -328,9 +430,11 @@ struct Port : Threads {
     Machine &m;
     Host host;
     card::Functions functions;
+    card::Cache cache;
     alignas(1024) cq::Slot list[cq::slots]{};
     cq::Piece tables[cq::slots][128]{};
     cq::Event events{};
+    uint32_t errors = 0;
     bool listening = false;
     int activity = 0;
     unsigned stops = 0, restarts = 0, retries = 0, abandoned = 0;
@@ -346,7 +450,11 @@ struct Port : Threads {
     void unlisten() {
         std::lock_guard guard(this->irq);
         listening = false;
-        cq::unlisten(m, 0);
+        errors |= cq::unlisten(m, 0);
+    }
+    uint32_t take_errors() {
+        std::lock_guard guard(this->irq);
+        return std::exchange(errors, 0);
     }
     void interrupt() {
         std::lock_guard guard(this->irq);
@@ -356,9 +464,10 @@ struct Port : Threads {
             assert(listening && times < 3);     // else it would never stop
             const auto event = cq::acknowledge(m, m.rd32(command::interrupt));
             events.done |= event.done;
+            errors |= event.errors;
             if (event.failed) {
                 events.failed = true;
-                cq::unlisten(m, 0);
+                errors |= cq::unlisten(m, 0);
                 listening = false;
             }
             if (event.done || event.failed) this->signal();
@@ -381,6 +490,7 @@ struct Port : Threads {
         const uint32_t bytes = w.running * sector, first = bytes > 1024 ? 1024 : bytes;
         const Segment segments[] = {{uint64_t(at), first}, {uint64_t(at) + first, bytes - first}};
         assert(describe(tables[slot], 128, segments, bytes > first ? 2 : 1, bytes));
+        if (w.write) __atomic_store_n(&cache.unsaved, true, __ATOMIC_RELEASE);
         list[slot] = cq::task(w.lba + w.done, w.running, w.write, uint64_t(tables[slot]));
         m.wr32(cq::doorbell, 1u << slot);
     }
@@ -394,6 +504,7 @@ struct Port : Threads {
     bool halt() {
         const bool ok = cq::halt(m, host, 500000);
         host.single();
+        cache.saw(take_errors());
         return ok;
     }
     void abandon() {
@@ -401,13 +512,11 @@ struct Port : Threads {
         cq::abandon(m, host);
     }
     bool restart() {
+        assert(!cache.unsaved && !cache.lost);
         ++restarts;
-        std::lock_guard lock(m.mutex);
         if (m.removed) return online = false;
-        // Without power, the card forgets its settings and tasks.
-        m.queue_mode = m.deaf = m.deaf_after = false;
-        m.inside = 0;
-        m.performance[card::queue_enable] = 0;
+        m.cut();
+        cache = {};
         return true;
     }
     bool stop() {
@@ -416,9 +525,15 @@ struct Port : Threads {
             abandon();
             return false;
         }
-        const bool answers = cq::abort(m, host);
-        if (answers && card::turn(host, functions.performance, card::queue_enable, false)) return true;
-        return restart();
+        return leave(card::stop(m, host, cache, take_errors()));
+    }
+    bool leave(bool answers) {
+        m.slow = true;
+        if (!answers) answers = card::stop(m, host, cache, 0);
+        const auto after = card::leave(host, functions.performance, cache, answers);
+        m.slow = false;
+        if (after == card::After::lost) return online = false;
+        return after == card::After::single || restart();
     }
     bool retry(queue::Request &request) {
         auto &w = static_cast<Work &>(request);
@@ -428,8 +543,12 @@ struct Port : Threads {
         assert(!m.queue_mode && !(m.config & cq::enabled) && !m.running() && !m.inside);
         auto *disk = &m.media[(w.lba + w.done) * sector], *memory = w.memory + w.done * sector;
         const size_t bytes = (w.blocks - w.done) * sector;
-        if (w.write) memcpy(disk, memory, bytes);
-        else memcpy(memory, disk, bytes);
+        if (w.write) {
+            memcpy(disk, memory, bytes);
+            m.store(w.lba + w.done, uint32_t(w.blocks - w.done));
+        } else {
+            memcpy(memory, disk, bytes);
+        }
         w.done = w.blocks;
         return true;
     }
@@ -447,7 +566,11 @@ struct Port : Threads {
         uint8_t buffer[2][card::page];
         const auto found = card::inspect(host, buffer);
         functions = found.functions;
-        if (!found.tasks || !card::turn(host, functions.performance, card::queue_enable, true)) return 0;
+        if (!found.tasks) return 0;
+        if (!card::enter(host, functions.performance, cache)) {
+            (void)leave(true);
+            return 0;
+        }
         run();
         q.open(found.tasks);
         return found.tasks;

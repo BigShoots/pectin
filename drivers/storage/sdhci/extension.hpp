@@ -6,25 +6,33 @@
 // Both work in queue mode while the controller's queue is halted and empty.
 namespace pectin::sdhci::card {
 
+// `status` collects the card status of every reply, as the card reports an
+// error only once.
 template<class Host>
-bool read(Host &host, Registers set, unsigned offset, unsigned bytes, uint8_t (&data)[page]) noexcept {
-    return host.data(command::read(48, extension(set, offset, bytes), page), nullptr, data);
+bool read(Host &host, Registers set, unsigned offset, unsigned bytes, uint8_t (&data)[page],
+          uint32_t *status = nullptr) noexcept {
+    uint32_t reply = 0;
+    const bool ok = host.data(command::read(48, extension(set, offset, bytes), page), &reply, data);
+    if (status) *status |= reply;
+    return ok;
 }
+
+// Out of range, write protected, illegal, or failed inside the card.
+constexpr uint32_t refused = 0x84780000;
 
 // Whether the card accepted the byte and is no longer busy with it.
 template<class Host>
 bool write(Host &host, Registers set, unsigned offset, uint8_t value) noexcept {
-    // Out of range, write protected, illegal, or failed inside the card.
-    constexpr uint32_t refused = 0x84780000;
     uint8_t data[page]{value};
     uint32_t reply = 0;
     return host.data(command::write(49, extension(set, offset, 1), page), &reply, data) && !(reply & refused);
 }
 
 template<class Host>
-bool shows(Host &host, Registers set, unsigned offset, uint8_t value, uint64_t limit) noexcept {
+bool shows(Host &host, Registers set, unsigned offset, uint8_t value, uint64_t limit,
+           uint32_t *status = nullptr) noexcept {
     uint8_t data[page];
-    return host.wait(limit, [&] { return read(host, set, offset, 1, data) && (data[0] & 1) == value; });
+    return host.wait(limit, [&] { return read(host, set, offset, 1, data, status) && (data[0] & 1) == value; });
 }
 
 // Turn a feature on or off and see that the card did.

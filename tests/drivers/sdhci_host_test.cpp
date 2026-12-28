@@ -2,6 +2,7 @@
 #include "bus.hpp"
 #include "command.hpp"
 #include <cstring>
+#include <utility>
 #include <cassert>
 #include <cstdio>
 
@@ -203,7 +204,7 @@ static void card_commands() {
                 else assert(!card.writes);
                 assert(card.resets == (stop && !success));
                 assert(card.expired == (busy && i == 4));
-                assert(card.reads == (success ? 4u : 0u));
+                assert(card.reads == (i > 2 ? 4u : 0u));    // once the card has replied
                 assert(reply[3] == card.reads);
                 if (card.resets && card.result) assert(card.last == card.result);
             }
@@ -228,8 +229,18 @@ static void card_commands() {
         uint32_t reply = 0;
         assert(command::execute(card, card, command::write(49,0x1234,64), &reply, data) == (stop > 3));
         assert(card.mask == 3 && card.sent == (stop > 2 ? 64 : 0) && !card.received);
-        assert(reply == (stop > 1) && card.resets == (stop > 0 && stop <= 3));
+        assert(reply == (i > 2) && card.resets == (stop > 0 && stop <= 3));
         if (stop) assert(card.request == 0x313a0000);
+    }
+}
+
+// A damaged reply still counts, but there is none after a time limit.
+static void failed_replies() {
+    for (const auto [result, replied] : {std::pair{0x28000u, true}, {0x48000u, true}, {0x88000u, true}, {0x18000u, false}}) {
+        CardProtocol card{1, result};
+        uint32_t reply[4]{};
+        assert(!command::execute(card, card, {13, 0x1234, command::short_reply}, reply, nullptr));
+        assert(card.reads == (replied ? 4u : 0u) && card.resets == 1);
     }
 }
 
@@ -243,6 +254,7 @@ int main() {
     assert(transfer(3, 2, false, false, Transport::adma).command == 0x193a0027);
     assert(transfer(3, 2, true, false, Transport::pio).command == 0x123a0036);
     card_commands();
+    failed_replies();
     step_down();
     descriptors();
     capacities();

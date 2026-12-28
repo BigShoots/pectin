@@ -9,6 +9,7 @@ enum Register : uint32_t {
     data = 0x20, present = 0x24, interrupt = 0x30
 };
 enum Event : uint32_t { complete = 1, finished = 2, writable = 16, readable = 32, error = 0x8000 };
+constexpr uint32_t damaged = 0xe0000;
 constexpr uint64_t timeout = 100000, busy_timeout = 500000, block_timeout = 1000000;
 // Normal response types, as the upper half of the issue register has them.
 constexpr uint32_t short_reply = 0x1a, busy_reply = 0x1b, data_reply = 0x3a;
@@ -52,6 +53,10 @@ bool execute(IO &io, Host &host, Request request, uint32_t *reply, uint8_t *payl
     request.start(io);
     const auto await = [&](Event event, uint64_t budget, unsigned spins) {
         const auto status = host.poll(event, budget, spins);
+        // Taken at once, whatever follows, as the card reports an error only
+        // once. A reply that got damaged on its way counts as far as it goes.
+        if (event == complete && reply && status & (complete | damaged))
+            for (unsigned i = 0; i < (request.bytes ? 1 : 4); ++i) reply[i] = io.rd32(response + i * 4);
         if ((status & (error | event)) == event) {
             io.wr32(interrupt, event);
             return true;
@@ -64,7 +69,6 @@ bool execute(IO &io, Host &host, Request request, uint32_t *reply, uint8_t *payl
 
     if (!await(complete, request.index ? timeout : 10000, request.bytes ? 0 : 256)) return false;
     if (request.output) {
-        if (reply) *reply = io.rd32(response);
         if (!await(writable, block_timeout, 0)) return false;
         host.send(payload, request.bytes);
         // The card is busy until it has carried out the write.
@@ -79,8 +83,6 @@ bool execute(IO &io, Host &host, Request request, uint32_t *reply, uint8_t *payl
         if (!await(finished, busy_timeout, 0)) return false;
         (void)host.available(2);
     }
-    if (reply)
-        for (unsigned i = 0; i < 4; ++i) reply[i] = io.rd32(response + i * 4);
     return true;
 }
 

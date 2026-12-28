@@ -182,6 +182,7 @@ struct Bench {
 
     explicit Bench(std::function<void(model::Machine &)> change = {}) {
         for (size_t i = 0; i < m.media.size(); ++i) m.media[i] = uint8_t(i / sector * 7 + i % 251);
+        m.flash = m.media;
         if (change) change(m);
         port.clock = &m.time;
         port.others = [this] { hardware(); if (!port.working) serve(); };
@@ -221,8 +222,8 @@ struct Bench {
         return w;
     }
     // Reads and writes that touch different sectors.
-    void mixture(unsigned count) {
-        for (unsigned i = 0; i < count; ++i) send(i * 40, 1 + i % 40, i % 3 == 0);
+    void mixture(unsigned count, bool writes = true) {
+        for (unsigned i = 0; i < count; ++i) send(i * 40, 1 + i % 40, writes && i % 3 == 0);
     }
     void settle() {
         for (unsigned i = 0; port.completed != work.size(); ++i) {
@@ -239,6 +240,32 @@ struct Bench {
             if (ok) assert(!memcmp(w->memory, &m.media[w->lba * sector], w->blocks * sector));
         }
         assert(!port.activity && !port.locked && !port.owned);
+    }
+    // Finished writes may be lost, so the card keeps its power and stays away.
+    void offline(unsigned good) {
+        assert(!port.online && port.cache.lost && !m.cuts && !port.restarts && !q.queueing());
+        for (auto &w : work) {
+            assert(w->completions == 1);
+            good -= w->ok;
+        }
+        assert(!good);
+        assert(!card::save(q, port.host, port.functions.performance, port.cache));
+        assert(!card::retire(q, port.host, port.functions, port.cache) && !m.cuts);
+    }
+    unsigned finished() const {
+        return unsigned(std::count_if(work.begin(), work.end(), [](auto &w) { return w->finished && w->ok; }));
+    }
+    bool save() {
+        port.own();
+        const bool ok = card::save(q, port.host, port.functions.performance, port.cache);
+        port.disown();
+        return ok;
+    }
+    bool retire() {
+        port.own();
+        const bool ok = card::retire(q, port.host, port.functions, port.cache);
+        port.disown();
+        return ok;
     }
     void left() {
         assert(!q.queueing() && !m.queue_mode && !m.inside && !(m.config & cq::enabled) && !port.listening);
@@ -327,31 +354,82 @@ static void waiting_thread() {
 // Whatever goes wrong, every request ends once and correctly.
 static void errors() {
     using Change = std::function<void(model::Machine &)>;
-    const struct { Change change; unsigned restarts; } cases[] = {
+    // `silent` cards can't be asked to save their cache any more.
+    const struct { Change change; unsigned restarts; bool silent = false; } cases[] = {
         {[](auto &) {}, 0},
         {[](auto &m) { m.error = 0x00010000; }, 0},             // a command got no reply
         {[](auto &m) { m.error = 0x02000000; }, 0},             // DMA
         {[](auto &m) { m.halts = false; }, 0},
-        {[](auto &m) { m.deaf_after = true; }, 1},
-        {[](auto &m) { m.aborts = false; }, 1},
+        {[](auto &m) { m.deaf_after = true; }, 1, true},
+        {[](auto &m) { m.aborts = false; }, 1, true},
         {[](auto &m) { m.leaves = false; }, 1},
     };
     for (auto &c : cases) {
         for (int after : {0, 1, 17, 60}) {
-            Bench b([&](auto &m) { c.change(m); m.fail_in = after; });
-            b.mixture(100);
-            b.settle();
-            b.check();
-            b.left();
-            assert(b.port.stops == 1 && b.port.restarts == c.restarts && b.port.retries == 100u - after);
+            for (const bool writes : {false, true}) {
+                Bench b([&](auto &m) { c.change(m); m.fail_in = after; });
+                b.mixture(100, writes);
+                b.settle();
+                assert(b.port.stops == 1);
+                if (writes && c.silent) {
+                    b.offline(after);
+                    continue;
+                }
+                b.check();
+                b.left();
+                assert(b.port.online && b.m.unsaved.empty() && !b.port.cache.on);
+                assert(b.port.restarts == c.restarts && b.port.retries == 100u - after);
+            }
         }
     }
-    Bench b;                                                    // the card reports the error itself
-    b.mixture(60);
-    b.m.queue_status |= 4;
-    b.settle();
-    b.check();
-    b.left();
+}
+
+// The card may report a lost write with any reply, once. While writes are
+// unsaved, an error of its own takes the disk offline.
+static void reported_errors() {
+    struct Case { uint32_t bits; bool harmful; };
+    for (const Case c : {Case{0x00080000, true}, {0x00100000, true}, {0x00200000, true}, {0x04000000, true},
+                         {0, true},                             // the controller doesn't tell which
+                         {0x00800000, false}, {0x00400000, false}}) {   // a command got damaged on its way
+        for (const bool writes : {false, true}) {
+            for (const unsigned index : {0, 12, 13, 43}) {      // 0 is the controller's own command
+                if (index && !c.bits) continue;
+                for (const bool damages : {false, true}) {
+                    if (damages && !index) continue;
+                    Bench b;
+                    b.mixture(100, writes);
+                    while (b.port.completed < 50) b.hardware(), b.serve();
+                    if (index) {
+                        b.m.late_index = index, b.m.late_error = c.bits, b.m.damages = damages;
+                        b.m.fail_in = 0;
+                    } else {
+                        b.m.refuse(c.bits);
+                    }
+                    const unsigned good = b.finished();
+                    b.settle();
+                    assert(!b.m.late_index && b.port.stops == 1);
+                    if (writes && c.harmful) {
+                        b.offline(good);
+                        assert(b.m.unsaved.empty());            // the rest was still worth saving
+                        continue;
+                    }
+                    b.check();
+                    b.left();
+                    assert(b.port.online);
+                }
+            }
+        }
+    }
+    // Between the last task and the flush, with no interrupt for it.
+    for (const bool retire : {false, true}) {
+        Bench b([](auto &m) { m.late_halt = true, m.late_error = 0x00080000; });
+        b.mixture(100);
+        while (b.port.completed < 50) b.hardware(), b.serve();
+        assert(!(retire ? b.retire() : b.save()));
+        const unsigned good = b.finished();
+        b.settle();
+        b.offline(good);
+    }
 }
 
 static void endless_task() {
@@ -393,9 +471,7 @@ static void removal() {
         assert(!b.port.activity && !(b.m.config & cq::enabled));
         // The next card starts with an empty queue.
         b.m.removed = false;
-        b.m.queue_mode = false;
-        b.m.performance[card::queue_enable] = 0;
-        b.m.inside = 0;
+        b.m.cut();
         b.port.own();
         assert(b.port.open(b.q) == 32);
         b.port.disown();
@@ -442,6 +518,111 @@ static void pauses() {
     closed.port.own();
     closed.q.close();
     closed.port.disown();
+}
+
+// A write that finished before the flush is in the flash after it.
+static void flushes() {
+    Bench b;
+    b.mixture(100);
+    while (b.port.completed < 50) b.hardware(), b.serve();
+    std::vector<Work *> saved;
+    for (auto &w : b.work) if (w->write && w->ok) saved.push_back(w.get());
+    assert(!saved.empty() && b.save() && b.q.queueing() && b.m.flushes == 1);
+    for (auto *w : saved) assert(!memcmp(&b.m.flash[w->lba * sector], w->memory, w->blocks * sector));
+    b.settle();
+    b.check();
+    assert(!b.m.unsaved.empty() && b.save() && b.m.unsaved.empty() && b.m.flushes == 2);
+    b.send(7000, 1, false);
+    b.settle();
+    assert(b.save() && b.m.flushes == 2);       // nothing new to save
+
+    for (unsigned times : {1, 2}) {             // the command gets damaged on its way
+        Bench again([&](auto &m) { m.flush_misses = times; });
+        again.mixture(50);
+        again.settle();
+        assert(again.save() && again.m.unsaved.empty() && again.q.queueing() && again.m.flushes == 1);
+    }
+    for (const uint64_t time : {500000, 1500000, 2500000, 3000000}) {   // the controller gives up first
+        for (const bool retire : {false, true}) {
+            Bench slow([&](auto &m) { m.flush_time = time; });
+            slow.mixture(50);
+            slow.settle();
+            assert((retire ? slow.retire() : slow.save()) && slow.m.unsaved.empty() && slow.port.online);
+            assert(slow.m.flushes == 1 && slow.q.queueing() == (!retire && time < 2000000));
+        }
+    }
+    Bench fast([](auto &m) { m.flush_misses = 100; m.only_fast = true; });
+    fast.mixture(100);
+    while (fast.port.completed < 50) fast.hardware(), fast.serve();
+    assert(fast.save());
+    fast.settle();
+    fast.check();
+    fast.left();
+    assert(fast.m.unsaved.empty() && !fast.port.restarts);
+}
+
+static void failed_flushes() {
+    const std::function<void(model::Machine &)> cases[] = {
+        [](auto &m) { m.flush_ends = false; },
+        [](auto &m) { m.flush_error = 0x00080000; },    // a second try would seem to work
+        [](auto &m) { m.flush_misses = 100; },
+        [](auto &m) { m.flush_time = 100000000; },
+        // Slow, and the error comes when the queue already recovers.
+        [](auto &m) { m.flush_time = 2500000, m.flush_error = 0x00080000; },
+        [](auto &m) { m.flush_time = 1500000, m.flush_error = 0x00100000; },
+    };
+    for (unsigned i = 0; i < std::size(cases); ++i) {
+        for (const bool retire : {false, true}) {
+            Bench b(cases[i]);
+            b.mixture(100);
+            while (b.port.completed < 50) b.hardware(), b.serve();
+            assert(!(retire ? b.retire() : b.save()));
+            const unsigned good = b.finished();
+            b.settle();
+            b.offline(good);
+            assert(!b.m.unsaved.empty() && !b.m.notified && (i == 2 || b.m.flushes == 1));
+        }
+    }
+}
+
+// Nobody has noticed yet that the card is gone. Its last writes went with it.
+static void pulled() {
+    for (const bool retire : {false, true}) {
+        for (const bool saved : {false, true}) {
+            Bench b;
+            b.mixture(100);
+            while (b.port.completed < 50) b.hardware(), b.serve();
+            if (saved) {
+                b.settle();
+                assert(b.save());
+            }
+            b.m.pull();
+            assert((retire ? b.retire() : b.save()) == saved && b.m.unsaved.empty() == saved);
+            b.settle();
+            for (auto &w : b.work) assert(w->completions == 1);
+        }
+    }
+}
+
+static void power_off() {
+    Bench b;
+    b.mixture(100);
+    while (b.port.completed < 50) b.hardware(), b.serve();
+    assert(b.retire() && b.m.notified && !b.q.queueing());
+    b.m.cut();
+    b.settle();
+    for (auto &w : b.work) {
+        assert(w->completions == 1);
+        if (w->ok) assert(!memcmp(w->memory, &b.m.media[w->lba * sector], w->blocks * sector));
+    }
+
+    // A card that doesn't turn its cache on goes back to single requests.
+    model::Machine m;
+    m.caches = false;
+    model::Port<Turns> port{m};
+    port.clock = &m.time;
+    queue::Queue<model::Port<Turns>> q{port};
+    assert(!port.open(q) && !m.queue_mode && !port.cache.on && !port.cache.lost && port.online && !m.cuts);
 }
 
 // A completion may send the next request, and wait for it.
@@ -581,7 +762,10 @@ static void threads(unsigned seed, int fail_in, bool pull) {
     running.emplace_back([&] {
         for (unsigned i = 0; i < 60; ++i) {
             port.own();
-            if (q.pause()) {
+            if (i % 2) {
+                const bool ok = card::save(q, port.host, port.functions.performance, port.cache);
+                assert(ok || pull);
+            } else if (q.pause()) {
                 assert(!m.running() || m.removed);
                 uint8_t data[card::page];
                 if (!m.removed) (void)card::read(port.host, port.functions.performance, 0, 1, data);
@@ -614,14 +798,19 @@ int main() {
     quiet_card();
     waiting_thread();
     errors();
+    reported_errors();
     endless_task();
     removal();
     pauses();
+    flushes();
+    failed_flushes();
+    pulled();
+    power_off();
     nested();
     for (unsigned seed = 1; seed <= 3; ++seed) {
         threads(seed, -1, false);
         threads(seed, 200, false);
         threads(seed, -1, true);
     }
-    puts("PASS SD extension registers, queueing policy, task order, errors, removal and threads");
+    puts("PASS SD extension registers, queueing policy, task order, errors, removal, cache and threads");
 }
