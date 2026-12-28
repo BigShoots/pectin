@@ -80,6 +80,7 @@ SOURCES = [
     "cam_uvc_bridge.cpp",
     "fan_rp1.cpp",
     "pwrbtn_bcm2712.cpp",
+    "watchdog_service.cpp",
     "smc_pi5.cpp",
     "boot_device.cpp",
     "header.cpp",

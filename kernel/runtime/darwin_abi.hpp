@@ -370,6 +370,10 @@ extern const int kpi_hz;
 /* What XNU calls to turn the machine off (0) or to restart it (1, after a panic 4). */
 using PlatformHaltFn = int (*)(unsigned int type);
 extern PlatformHaltFn kpi_PE_halt_restart;
+bool kpi_IOPMRootDomainGetWillShutdown(void);
+bool kpi_vfs_shutdown_in_progress(void);
+bool kpi_vfs_shutdown_finished(void);
+uint64_t kpi_vfs_last_completion_time(void);    /* mach_absolute_time of the last disk operation */
 int kpi_IOFindBSDRoot(char *rootName, unsigned int rootNameSize, uint32_t *rootDev, uint32_t *flags);
 int kpi_OSKextLoadKextWithIdentifier(const char *kext_id);
 

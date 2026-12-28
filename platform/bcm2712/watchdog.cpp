@@ -1,5 +1,6 @@
 #include "watchdog.hpp"
 #include "vma2_kpi.hpp"
+#include "watchdog_service.hpp"
 
 namespace pectin::watchdog {
 namespace {
@@ -7,7 +8,10 @@ namespace {
 Watchdog<MmioRegion> dog;
 PlatformHaltFn next_halt;
 
-void interrupt(OSObject *, void *, IOService *, int) noexcept { dog.tick(); }
+void interrupt(OSObject *, void *, IOService *, int) noexcept {
+    dog.tick();
+    enforce_checkins();
+}
 
 int halt(unsigned type) noexcept {
     dog.stop();
@@ -54,6 +58,7 @@ void start() noexcept {
     __atomic_store_n(&kpi_PE_halt_restart, halt, __ATOMIC_RELEASE);
     dog.arm();
     klog("[pectin:watchdog] on: restarts the Pi 15 s after a freeze\n");
+    publish_service();
 }
 
 }  // namespace pectin::watchdog

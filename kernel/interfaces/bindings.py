@@ -61,6 +61,11 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_hz", "_hz"),
     ("kpi_IOFindBSDRoot", "_IOFindBSDRoot"),
     ("kpi_PE_halt_restart", "_PE_halt_restart"),
+    ("kpi_panic", "_panic"),
+    ("kpi_IOPMRootDomainGetWillShutdown", "_IOPMRootDomainGetWillShutdown"),
+    ("kpi_vfs_shutdown_in_progress", "_vfs_shutdown_in_progress"),
+    ("kpi_vfs_shutdown_finished", "_vfs_shutdown_finished"),
+    ("kpi_vfs_last_completion_time", "_vfs_last_completion_time"),
     ("kpi_OSKextLoadKextWithIdentifier", "_OSKextLoadKextWithIdentifier"),
     # OSMetaClass & OSObject (raw preModLoad/postModLoad wrapped in iokit.cpp with sKextLock)
     ("kpi_OSMetaClass_preModLoad_raw", "__ZN11OSMetaClass10preModLoadEPKc"),

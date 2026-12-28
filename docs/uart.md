@@ -28,6 +28,8 @@ After a kernel panic, the Pi restarts on its own, as a Mac does. **Record the se
 
 If macOS stops without a panic, the Pi’s hardware watchdog restarts it after 15 seconds, without a report. It starts once the startup disk is found.
 
+If only the desktop or another important part of macOS stops, Apple’s `watchdogd` handles it, as on a Mac. After about 40 seconds without an answer it ends the desktop, which brings back the login window. If that doesn’t help, the Pi panics after about two minutes and restarts. Unlike on a Mac, drivers that take longer than a minute to start don’t cause a restart. People connect hardware to a Pi that Apple never tested, and one slow driver would restart it over and over.
+
 ## Use the 40-pin header
 
 In your board’s section of `config.txt`, uncomment both lines below. On the standard Pi 5, also comment out `dtparam=uart0=on`.

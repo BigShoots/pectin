@@ -1,4 +1,5 @@
 #include "watchdog.hpp"
+#include "watchdog_checkins.hpp"
 
 #undef NDEBUG
 #include <assert.h>
@@ -90,6 +91,45 @@ void test_stop_is_bounded() {
     dog.tick();
 }
 
+constexpr uint64_t kSecond = 1000000;
+
+void test_no_limit_before_the_first_check_in() {
+    Checkins checkins;
+    assert(checkins.enabled() && !checkins.overdue(86400 * kSecond, {}));
+}
+
+void test_late_check_in() {
+    Checkins checkins;
+    checkins.check_in(100 * kSecond);
+    assert(!checkins.overdue(190 * kSecond, {}) && checkins.overdue(191 * kSecond, {}) == 91);
+    checkins.check_in(191 * kSecond);
+    assert(!checkins.overdue(281 * kSecond, {}) && checkins.count() == 2);
+    assert(!checkins.overdue(190 * kSecond, {}));     // the interrupt read the clock before the check-in
+}
+
+void test_monitoring_off() {
+    Checkins checkins;
+    checkins.check_in(1 * kSecond);
+    checkins.disable();
+    assert(!checkins.enabled() && !checkins.overdue(1000 * kSecond, {}));
+    checkins.enable(1000 * kSecond);
+    assert(checkins.enabled() && !checkins.count() && !checkins.overdue(1090 * kSecond, {}));
+    assert(checkins.overdue(1100 * kSecond, {}) == 100);
+}
+
+void test_shutdown() {
+    Checkins checkins;
+    checkins.check_in(1000 * kSecond);
+    const auto overdue = [&](uint64_t after, Shutdown shutdown) {
+        return checkins.overdue((1000 + after) * kSecond, shutdown);
+    };
+    const auto disk = [](uint64_t after) { return Shutdown{true, true, (1000 + after) * kSecond}; };
+    assert(!overdue(180, {true, false, 0}) && overdue(181, {true, false, 0}) == 181);
+    // A disk that still works gets more time, but not forever.
+    assert(!overdue(500, disk(380)) && overdue(501, disk(380)) == 501);
+    assert(!overdue(1200, disk(1200)) && overdue(1201, disk(1201)) == 1201);
+}
+
 }  // namespace
 
 int main() {
@@ -98,5 +138,9 @@ int main() {
     test_countdown();
     test_stop_is_final();
     test_stop_is_bounded();
+    test_no_limit_before_the_first_check_in();
+    test_late_check_in();
+    test_monitoring_off();
+    test_shutdown();
     puts("[WATCHDOG-TEST] PASS");
 }
