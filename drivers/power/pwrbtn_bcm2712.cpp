@@ -172,12 +172,12 @@ void setup_pwr_irq() noexcept {
         (void)kpi_IOService_unregisterInterrupt(g.irq_nub, 0);
         return;
     }
-    const uint32_t ei = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEi)) & ~kPwrGpioBit;
-    const uint32_t ec = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEc)) | kPwrGpioBit;
+    const EdgeSelect sel = both_edges({g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEi)),
+                                       g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEc))});
     const uint32_t mk = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegMask)) | kPwrGpioBit;
     g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegStat), kPwrGpioBit);
-    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEi), ei);
-    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEc), ec);
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEi), sel.ei);
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEc), sel.ec);
     g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegMask), mk);
     g.l2.wr32(kGioL2MaskClear, 1u);
     g.irq_enabled = true;
@@ -205,7 +205,7 @@ void poll_tick(OSObject *, IOTimerEventSource *timer) noexcept {
         report(Edge::Press, now);
         report(Edge::Release, now);
     }
-    if (!g.irq_enabled || !g.deb.armed || g.deb.candidate_pressed != g.deb.reported_pressed) {
+    if (!g.irq_enabled || !g.deb.settled()) {
         (void)kpi_IOTimerEventSource_setTimeoutMS(timer, g.poll_ms);
     }
 }

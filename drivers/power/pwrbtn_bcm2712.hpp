@@ -51,6 +51,16 @@ inline constexpr uint32_t gio_reg(uint32_t bank, uint32_t reg) noexcept {
     return bank * kGioBankStride + reg;
 }
 
+/* Which edges of the line interrupt. EI set: both. EI clear: only the one EC names, 1 = rising. The press
+ * is the falling edge and the release the rising one, and both have to interrupt, as Linux gpio-keys
+ * asks for (IRQ_TYPE_EDGE_BOTH in brcmstb_gpio_irq_set_type). */
+struct EdgeSelect {
+    uint32_t ei, ec;
+};
+inline constexpr EdgeSelect both_edges(EdgeSelect now) noexcept {
+    return {now.ei | kPwrGpioBit, now.ec & ~kPwrGpioBit};
+}
+
 /* Non-AON pinctrl (pinctrl@7d504100), read only for diagnostics. Field positions for gpio20 from
  * drivers/pinctrl/bcm/pinctrl-bcm2712.c: C0 GPIO_REGS(20, 2, 4, 8, 12), D0 GPIO_REGS(20, 1, 4, 5, 2):
  * mux = 4-bit field at byte (mr * 4), shift (mb * 4); pull = 2-bit field at byte (pr * 4), shift
@@ -174,6 +184,9 @@ struct Debouncer {
         if (edge_us) *edge_us = candidate_since_us;
         return reported_pressed ? Edge::Press : Edge::Release;
     }
+
+    /* Nothing to wait for: the next change of the line comes with an interrupt. */
+    bool settled() const noexcept { return armed && candidate_pressed == reported_pressed; }
 };
 
 /* A press that ends a sleep can be shorter than the wake itself. The debouncer then only sees the
