@@ -496,6 +496,12 @@ uint32_t kpi_IOSurface_getHeight(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getBytesPerRow(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getBytesPerElement(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getPixelFormat(const pectin::IOSurface *surf);
+uint32_t kpi_IOSurface_getPlaneCount(const pectin::IOSurface *surf);
+uint64_t kpi_IOSurface_getPlaneOffset(const pectin::IOSurface *surf, uint32_t plane);
+uint32_t kpi_IOSurface_getPlaneBytesPerRow(const pectin::IOSurface *surf, uint32_t plane);
+void kpi_IOSurface_increment_use_count(pectin::IOSurface *surf);
+void kpi_IOSurface_decrement_use_count(pectin::IOSurface *surf);
+void kpi_IOSurface_getBulkAttachments(const pectin::IOSurface *surf, void *block, uint64_t *size);
 
 // RP1 USB adapter, adapted from Cam396/ProjectMalum (MIT), copyright (c) 2026 cam396.
 // See docs/apple-usb.md and third_party/licenses/cam396.txt.

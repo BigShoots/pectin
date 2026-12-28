@@ -12778,6 +12778,23 @@ static void rv_hdr_videos_on_gpu(void) {
     setOption(forced, 1);
 }
 
+/* CoreMedia's color space for a BT.709 film is not the one that QuartzCore knows as BT.709, so
+ * without ICC support a display takes no film on a layer of its own. QuartzCore's own setting skips that check. */
+static void rv_films_on_their_own_layer(void) {
+    static int done;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
+    const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
+    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
+    const unsigned any = 115;
+    const char *name = option && setOption ? option(any) : NULL;
+    if (!name || strcmp(name, "CA_DETACH_ANY_PRIMARIES")) {
+        pectin_public_log("QuartzCore has no setting for films on their own layer");
+        return;
+    }
+    setOption(any, 1);
+    pectin_public_log("Films may have a layer of their own");
+}
+
 @implementation PectinV3DDevice
 PECTIN_RESOLVE_FALLBACK
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port { return [self initWithAcceleratorPort:port options:0]; }
@@ -12791,6 +12808,7 @@ PECTIN_RESOLVE_FALLBACK
         if (addon) return addon;
         gDev.isWindowServer = 1;
         gIsWindowServer = 1;
+        rv_films_on_their_own_layer();
         /* One pipeline compile can use three cores. Leave time for WindowServer to render. */
         mfrp_set_compile_threads(1);
         /* These threads draw. They must not wait for the disk to keep a shader. */

@@ -164,6 +164,12 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOSurface_getBytesPerRow", "__ZNK9IOSurface14getBytesPerRowEv"),
     ("kpi_IOSurface_getBytesPerElement", "__ZNK9IOSurface18getBytesPerElementEv"),
     ("kpi_IOSurface_getPixelFormat", "__ZNK9IOSurface14getPixelFormatEv"),
+    ("kpi_IOSurface_getPlaneCount", "__ZNK9IOSurface13getPlaneCountEv"),
+    ("kpi_IOSurface_getPlaneOffset", "__ZNK9IOSurface14getPlaneOffsetEj"),
+    ("kpi_IOSurface_getPlaneBytesPerRow", "__ZNK9IOSurface19getPlaneBytesPerRowEj"),
+    ("kpi_IOSurface_increment_use_count", "__ZN9IOSurface19increment_use_countEv"),
+    ("kpi_IOSurface_decrement_use_count", "__ZN9IOSurface19decrement_use_countEv"),
+    ("kpi_IOSurface_getBulkAttachments", "__ZNK9IOSurface18getBulkAttachmentsEP34IOSurfaceColorAndSpatialKeysStructPm"),
     # IOMemoryDescriptor / IOBufferMemoryDescriptor / IOMemoryMap
     ("kpi_IOMemoryDescriptor_withPhysicalAddress", "__ZN18IOMemoryDescriptor19withPhysicalAddressEyyj"),
     ("kpi_IOMemoryDescriptor_map", "__ZN18IOMemoryDescriptor3mapEj"),
