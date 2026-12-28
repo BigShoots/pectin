@@ -46,6 +46,29 @@ static inline void restore_interrupts(volatile uint32_t *bank, const LineSet sav
     }
 }
 
+// The power manager's watchdog counts on while no core can refill it. See platform/bcm2712/watchdog.hpp.
+enum {
+    WatchdogControl = 0x1c / 4, WatchdogCountdown = 0x24 / 4,
+    WatchdogPassword = 0x5a000000, WatchdogAction = 0x30, WatchdogLimit = 15 << 16
+};
+
+static inline void set_watchdog_action(volatile uint32_t *power, uint32_t action) {
+    power[WatchdogControl] = WatchdogPassword | (power[WatchdogControl] & 0xffffff & ~WatchdogAction) | action;
+}
+
+// Returns what the watchdog does at zero, or 0 if it is off.
+static inline uint32_t pause_watchdog(volatile uint32_t *power) {
+    const uint32_t action = power[WatchdogControl] & WatchdogAction;
+    if (action) set_watchdog_action(power, 0);
+    return action;
+}
+
+static inline void resume_watchdog(volatile uint32_t *power, uint32_t action) {
+    if (!action) return;
+    power[WatchdogCountdown] = WatchdogPassword | WatchdogLimit;
+    set_watchdog_action(power, action);
+}
+
 // The first pending wake source, or 0.
 static inline unsigned wake_line(volatile uint32_t *bank, const LineSet wake) {
     for (unsigned i = 0; i < SleepWords; ++i) {

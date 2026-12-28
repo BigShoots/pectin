@@ -1,11 +1,13 @@
 // A guest for the production EL2 shim on QEMU's virt machine, in the place of
 // XNU. It turns cores off and on and suspends until the real-time clock wakes it.
 #include "power.h"
+#include "sleep.h"
 #include <stdint.h>
 
 enum { Cores = 4, WakeLine = 34, OtherLine = 50, Cycles = 200 };
 #define GIC   ((volatile uint32_t *)0x08000000)
 #define CLOCK ((volatile uint32_t *)0x09010000) // PL031: data, match, load, control, mask, raw, masked, clear
+#define POWER ((volatile uint32_t *)0x5f000000) // memory in place of the power manager
 #define WAKE_SOURCE 0x77770009ULL
 #define WAKE_TAKE   0x7777000aULL
 #define CONTEXT     0x1122334455667788ULL
@@ -87,6 +89,18 @@ static void first_boot(void) {
     CHECK(hvc(CPU_ON64, 2, (uintptr_t)_start, CONTEXT) == PSCI_ALREADY_ON);
     stay_on[2] = 0;
 
+    // The watchdog stops and starts again in full. One that is off stays off.
+    POWER[WatchdogControl] = 0x122;
+    CHECK(pause_watchdog(POWER) == 0x20 && POWER[WatchdogControl] == 0x5a000102);
+    resume_watchdog(POWER, 0x20);
+    CHECK(POWER[WatchdogControl] == 0x5a000122 && POWER[WatchdogCountdown] == 0x5a0f0000);
+    POWER[WatchdogControl] = 0x102;
+    POWER[WatchdogCountdown] = 1;
+    CHECK(pause_watchdog(POWER) == 0);
+    resume_watchdog(POWER, 0);
+    CHECK(POWER[WatchdogControl] == 0x102 && POWER[WatchdogCountdown] == 1);
+    POWER[WatchdogControl] = 0x122;
+
     // Neither another interrupt nor a leftover software interrupt may wake.
     volatile uint8_t *targets = (volatile uint8_t *)GIC + 0x800;
     targets[WakeLine] = targets[OtherLine] = 1; // core 0, as the kernel routes them
@@ -115,6 +129,8 @@ void start(uint64_t context) {
     check_reset_state(context, CONTEXT);
     CHECK(CLOCK[5] == 1); // the clock had reached its alarm
     if (suspends == 1) CHECK(ticks() - suspended_at > frequency() / 2);
+    CHECK(POWER[WatchdogControl] == 0x5a000122 && POWER[WatchdogCountdown] == 0x5a0f0000);
+    POWER[WatchdogCountdown] = 1;
     CHECK(hvc(WAKE_TAKE, OtherLine, 0, 0) == 0);
     CHECK(hvc(WAKE_TAKE, WakeLine, 0, 0) == 1 && hvc(WAKE_TAKE, WakeLine, 0, 0) == 0);
     CHECK(GIC[0x100/4 + OtherLine/32] == 1u << (OtherLine % 32)); // enabled as before

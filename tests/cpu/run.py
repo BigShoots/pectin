@@ -92,7 +92,7 @@ def panic_log(work):
 def sleep(work):
     image, guest = work / "shim.elf", work / "guest.elf"
     subprocess.run([*compiler, "-Os", "-Wall", "-Wextra", "-Werror", "-DTARGET_PI5", "-DGICD_BASE=0x08000000",
-                    "-DGICC_BASE=0x08010000", "-DCORE_AFFINITY_SHIFT=0", "-T", shim / "resident.ld",
+                    "-DGICC_BASE=0x08010000", "-DPOWER_BASE=0x5f000000", "-DCORE_AFFINITY_SHIFT=0", "-T", shim / "resident.ld",
                     "-Wl,--defsym=resident_base=0x40080000,--defsym=resident_bytes=65536",
                     shim / "cpu.S", shim / "el2.c", "-o", image], check=True)
     # KERNEL_ENTRY_PA of the shim

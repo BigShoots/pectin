@@ -252,7 +252,7 @@ macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with
 
 - **Waking.** The power button is the only wake source. The keyboard, mouse, network and scheduled wakes do not wake the Pi yet. A driver registers a wake source with the hypervisor call `0x77770009`. Without one, a sleep ends at once.
 - **Automatic sleep.** macOS can now also sleep by itself when idle, as set in System Settings > Energy. A Pi that is used over the network has to be kept awake there.
-- **Watchdog.** Nothing resets the watchdog of the `pi5_hw_wdt` boot argument during sleep, so it restarts the Pi. It is off by default.
+- **Watchdog.** The [hardware watchdog](uart.md) is off during sleep, because no core runs to refill it. It starts again with the full 15 seconds before macOS continues. A Pi that hangs while asleep doesn't restart by itself.
 
 ### Add-on drivers
 

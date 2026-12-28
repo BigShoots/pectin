@@ -12,6 +12,7 @@
 #ifndef GICD_BASE // tests/cpu/sleep.c runs this file on QEMU's virt machine
 #define GICD_BASE 0x107fff9000ULL
 #define GICC_BASE 0x107fffa000ULL
+#define POWER_BASE 0x107d200000ULL
 #define CORE_AFFINITY_SHIFT 8 // BCM2712 numbers cores in Aff1
 #endif
 #else
@@ -389,6 +390,7 @@ static uint64_t suspend(TrapFrame *frame) {
         if (!wait_until_parked(i)) return PSCI_DENIED;
 
     volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
+    volatile uint32_t *power = (volatile uint32_t *)POWER_BASE;
     LineSet enabled;
     uart_puts("[EL2 sleep] suspend\n");
     el2_flush_xnu_smp_handoff();
@@ -396,11 +398,13 @@ static uint64_t suspend(TrapFrame *frame) {
     /* Interrupts go to EL2, where PSTATE masks them, so they stay pending for the kernel. */
     __asm__ volatile("msr hcr_el2, %0\nisb" :: "r"(HCR_RW | HCR_IMO | HCR_FMO));
     unsigned line = 0;
+    const uint32_t watchdog = pause_watchdog(power);
     /* The timer's event stream ends each WFE after about a millisecond. WFI would need the
      * CPU interface of the interrupt controller to let the wake source through. */
     __asm__ volatile("msr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
     while (has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources)))
         __asm__ volatile("dsb sy\nwfe" ::: "memory");
+    resume_watchdog(power, watchdog);
     restore_interrupts(gicd, enabled);
     g_woken_by = line;
     uart_puts("[EL2 sleep] woken by interrupt "); uart_hex(line); uart_puts("\n");
