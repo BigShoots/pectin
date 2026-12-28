@@ -25,6 +25,7 @@ struct OSDictionary;
 namespace fan { struct Config; }
 namespace led { struct Config; }
 namespace header { struct Config; }
+namespace sd { enum class Queueing : uint8_t; }
 namespace xhci::host { struct Tuning; }
 namespace supply { struct Supply; }
 }
@@ -50,6 +51,8 @@ const header::Config &ports() noexcept;
 const fan::Config &cooling() noexcept;
 // ACT LED wiring and trigger; not valid when the tree describes another layout.
 const led::Config &activity_led() noexcept;
+// Which microSD cards may queue commands. Off without a readable tree.
+sd::Queueing sd_queueing() noexcept;
 
 // True when config.txt makes the USB-C port a USB device.
 bool usb_c_device() noexcept;

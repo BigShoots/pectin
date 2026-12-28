@@ -8,6 +8,7 @@
 #include "led_tree.hpp"
 #include "port.hpp"
 #include "supply_tree.hpp"
+#include "sd_tree.hpp"
 #include "header_config.hpp"
 #include "rp1_interrupts.hpp"
 #include "dwc3_tree.hpp"
@@ -58,6 +59,7 @@ struct State {
     led::Config act_led;
     bool usb_c_device;
     supply::Supply supply;
+    sd::Queueing sd_queueing;
     header::Config ports;
     bool have_boot_mode;
     bool have_partition;
@@ -426,6 +428,7 @@ const char *read_firmware_fdt() noexcept {
         g.act_led = led::discover(tree);
         g.usb_c_device = usb::port::enabled(tree);
         g.supply = supply::read(tree);
+        g.sd_queueing = sd::discover(tree);
         const auto speed = tree.get("/axi/pcie@1000110000", "max-link-speed");
         g.pcie1_speed = platform::pcie::link_speed_limit(speed.bytes, speed.size);
         constexpr auto rtc = "/soc@107c000000/rpi_rtc";
@@ -552,6 +555,8 @@ const led::Config &activity_led() noexcept { return g.act_led; }
 bool usb_c_device() noexcept { return g.usb_c_device; }
 
 const supply::Supply &power_supply() noexcept { return g.supply; }
+
+sd::Queueing sd_queueing() noexcept { return g.sd_queueing; }
 
 bool rtc_charge_microvolts(uint32_t &microvolts) noexcept {
     if (!g.have_rtc_charge) return false;
