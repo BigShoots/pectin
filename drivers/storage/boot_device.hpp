@@ -53,6 +53,9 @@ const led::Config &activity_led() noexcept;
 // True when config.txt makes the USB-C port a USB device.
 bool usb_c_device() noexcept;
 
+// What the power supply is rated for, in milliamperes. Zero if the bootloader doesn't say.
+uint32_t supply_current() noexcept;
+
 /* Read an HDMI controller's compatible string and DMA40 request from the firmware FDT. */
 const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept;
 

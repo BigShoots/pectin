@@ -1,4 +1,5 @@
 #include "port.hpp"
+#include "supply_tree.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -6,7 +7,7 @@
 
 using namespace pectin;
 
-// Each argument is <tree>:<1 if the USB-C port is on>.
+// Each argument is <tree>:<1 if the USB-C port is on>,<rated current of the power supply>.
 int main(int argc, char **argv) {
     assert(argc > 1);
     for (int i = 1; i < argc; ++i) {
@@ -18,8 +19,11 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> bytes(1 << 20);
         const auto size = static_cast<uint32_t>(fread(bytes.data(), 1, bytes.size(), f));
         fclose(f);
-        if (usb::port::enabled({bytes.data(), size}) != (*expected == '1')) {
-            fprintf(stderr, "%s: expected %s\n", argv[i], expected);
+        char got[16];
+        snprintf(got, sizeof got, "%d,%u", usb::port::enabled({bytes.data(), size}),
+                 supply::rated_current({bytes.data(), size}));
+        if (strcmp(got, expected)) {
+            fprintf(stderr, "%s: got %s, expected %s\n", argv[i], got, expected);
             return 1;
         }
     }
@@ -46,6 +50,8 @@ int main(int argc, char **argv) {
         assert(!network(off));
     assert(!usb::port::loads({}, "g_ether"));
 
+    static_assert(supply::watts(5000) == 25 && supply::watts(3000) == 15 && supply::watts(900) == 4);
+
     const uint8_t board[6]{0xd8, 0x3a, 0xdd, 0x01, 0x02, 0x03};
     uint8_t device[6], host[6];
     assert(usb::port::addresses(board, device, host));
@@ -71,5 +77,5 @@ int main(int argc, char **argv) {
     check("Raspberry Pi 500", 17, "Raspberry Pi 500");
     check("Raspberry Pi 500", 12, "Raspberry Pi");
     check("A name that is longer than the thirty-one characters", 53, "A name that is longer than the ");
-    puts("PASS USB-C port: config.txt and cmdline.txt settings, addresses and name");
+    puts("PASS USB-C port: config.txt and cmdline.txt settings, power supply, addresses and name");
 }

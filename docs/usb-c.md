@@ -19,6 +19,8 @@ To use the port for power only, remove `modules-load=dwc2,g_ether`. Other module
 
 A computer’s port often supplies only 3 A. A Pi 5 then [doesn’t start from a USB drive](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#differences-on-raspberry-pi-5) unless `config.txt` has `usb_max_current_enable=1`.
 
+System Information → Power shows the rating of the power supply.
+
 ## How it works
 
 macOS already has the software for connecting one Mac to another over USB. The [driver](../drivers/usb/device/usb_device.cpp) adds what differs on the Pi, the [DWC2 controller](../drivers/usb/device/dwc2.hpp) in the BCM2712. The controller reaches only the first 4 GB of memory, so network data is copied through buffers there. The port uses Raspberry Pi’s USB IDs because a Mac hides the network of a device with Apple’s.

@@ -15,6 +15,7 @@
 #include "v3d_service.hpp"
 #include "nvme_bcm2712.hpp"
 #include "nvstore_ean.hpp"
+#include "power_supply.hpp"
 #include "pwrbtn_bcm2712.hpp"
 #include "act_led.hpp"
 #include "rtc_bcm2712.hpp"
@@ -153,6 +154,7 @@ void finish_search(bool selected) {
     hdmi_audio::register_device();
     cam::init();
     usb::port::start();
+    supply::publish();
 }
 
 } // namespace

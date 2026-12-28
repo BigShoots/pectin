@@ -144,6 +144,7 @@ void sdhci::root_device_resolved() noexcept { record("release sd"); }
 void hdmi_audio::register_device() noexcept { record("audio"); }
 bool cam::init() noexcept { return record("camera"); }
 void usb::port::start() noexcept { record("usb-c"); }
+void supply::publish() noexcept { record("supply"); }
 }
 
 int main(int argc, char **argv) {
@@ -170,9 +171,9 @@ int main(int argc, char **argv) {
     expect({"lookup", "media", "verify", "release sd"});
     result = 0;
     assert(!pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags));
-    expect({"lookup", "media", "verify", "uuid", "button", "smc", "release sd", "audio", "camera", "usb-c"});
+    expect({"lookup", "media", "verify", "uuid", "button", "smc", "release sd", "audio", "camera", "usb-c", "supply"});
     assert(!pectin::pectin_find_bsd_root(nullptr, sizeof(name), &dev, &flags));
-    expect({"lookup", "button", "smc", "release sd", "audio", "camera", "usb-c"});
+    expect({"lookup", "button", "smc", "release sd", "audio", "camera", "usb-c", "supply"});
     result = -1;
     assert(pectin::pectin_find_bsd_root(name, 0, &dev, &flags) == -1);
     expect({"lookup", "release sd"});
