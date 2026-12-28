@@ -367,6 +367,9 @@ void *kpi_cpu_to_processor(int cpu);
 int kpi_processor_info(void *processor, int flavor, void **host, uint32_t *info, uint32_t *count);
 unsigned int kpi_ml_get_cpu_count(void);
 extern const int kpi_hz;
+/* What XNU calls to turn the machine off (0) or to restart it (1, after a panic 4). */
+using PlatformHaltFn = int (*)(unsigned int type);
+extern PlatformHaltFn kpi_PE_halt_restart;
 int kpi_IOFindBSDRoot(char *rootName, unsigned int rootNameSize, uint32_t *rootDev, uint32_t *flags);
 int kpi_OSKextLoadKextWithIdentifier(const char *kext_id);
 

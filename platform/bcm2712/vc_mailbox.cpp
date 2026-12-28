@@ -94,7 +94,7 @@ State g{};
  * had processed the new request (words[1] still 0 -> false), and left its own
  * reply queued for the call after: every later call failed. Symptoms on the
  * Pi (2026-12-09): GET_INFO telemetry reads 0 MHz / 0.0 C after the first few
- * minutes of uptime, and the thermal watchdog's get_temperature() fails
+ * minutes of uptime, and the thermal limit's get_temperature() fails
  * silently, so it can no longer throttle.
  *
  * Now: (1) before sending, wait for a reply still owed by a timed-out call and
@@ -423,26 +423,9 @@ Rates apply_locked(bool arm, bool v3d, bool read_back) noexcept {
     return actual;
 }
 
-void thermal_watchdog_thread(void *) {
-    constexpr uint64_t kPmPhys = 0x107d200000ULL;
-    constexpr uint32_t kPmPassword = 0x5a000000u;
-    constexpr uint32_t kPmRstc = 0x1cu;
-    constexpr uint32_t kPmWdog = 0x24u;
-    MmioRegion pm_wdt{};
-    uint32_t wdt_sec = 0u;
-    if (kpi_PE_parse_boot_argn("pi5_hw_wdt", &wdt_sec, sizeof(wdt_sec)) && wdt_sec != 0u) {
-        if (wdt_sec == 1u) wdt_sec = 15u;
-        else if (wdt_sec < 5u) wdt_sec = 5u;
-        else if (wdt_sec > 15u) wdt_sec = 15u;
-        if (pm_wdt.map(kPmPhys, 0x1000u)) {
-            pm_wdt.wr32(kPmWdog, kPmPassword | (wdt_sec << 16));
-            pm_wdt.wr32(kPmRstc, kPmPassword | (pm_wdt.rd32(kPmRstc) & 0xffffffcfu) | 0x20u);
-            klog("[pectin:wdt] BCM2712 hardware watchdog armed (timeout=%us, pet=5s)\n", wdt_sec);
-        }
-    }
+void thermal_limit_thread(void *) {
     for (;;) {
         kpi_IOSleep(5000u);
-        if (pm_wdt.valid()) pm_wdt.wr32(kPmWdog, kPmPassword | (wdt_sec << 16));
         uint32_t temp = 0;
         if (!get_temperature(&temp)) continue;
         const bool hot = clock_policy::Policy::throttled(clock_limited(), temp);
@@ -513,8 +496,7 @@ bool init() noexcept {
     udelay(2000u);
     klog("[pectin:clock] firmware acknowledged ARM/V3D %u/%u MHz\n",
          boot.arm / 1000000u, boot.v3d / 1000000u);
-    klog("[pectin:mailbox] Starting thermal watchdog thread...\n");
-    kpi_IOCreateThread(thermal_watchdog_thread, nullptr);
+    kpi_IOCreateThread(thermal_limit_thread, nullptr);
     g.initialized = true;
     (void)g.avs_tmon.map(0x107d542000ULL, 0x300u);
     cpu_dvfs_start();

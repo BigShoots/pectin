@@ -60,6 +60,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_ml_get_cpu_count", "_ml_get_cpu_count"),
     ("kpi_hz", "_hz"),
     ("kpi_IOFindBSDRoot", "_IOFindBSDRoot"),
+    ("kpi_PE_halt_restart", "_PE_halt_restart"),
     ("kpi_OSKextLoadKextWithIdentifier", "_OSKextLoadKextWithIdentifier"),
     # OSMetaClass & OSObject (raw preModLoad/postModLoad wrapped in iokit.cpp with sKextLock)
     ("kpi_OSMetaClass_preModLoad_raw", "__ZN11OSMetaClass10preModLoadEPKc"),

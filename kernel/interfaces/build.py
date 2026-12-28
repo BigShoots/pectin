@@ -52,6 +52,7 @@ def empty_addon_slot() -> bytes:
 
 SOURCES = [
     "vc_mailbox.cpp",
+    "watchdog.cpp",
     "cpu_report.cpp",
     "hevc_bus.cpp",
     "hevc_irq_bus.cpp",

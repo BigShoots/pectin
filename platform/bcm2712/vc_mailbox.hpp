@@ -101,7 +101,7 @@ struct EdidMode {
     EdidTiming timings[kEdidMaxTimings];
 };
 
-/* Prepare the property channel without configuring clocks or starting the watchdog. */
+/* Prepare the property channel without configuring clocks or starting the thermal limit. */
 bool prepare() noexcept;
 bool init() noexcept;
 bool is_ready() noexcept;

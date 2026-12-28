@@ -26,6 +26,7 @@
 #include "v3d71_hw.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
+#include "watchdog.hpp"
 #include "wifi_cyw43455.hpp"
 
 // Volatile: an installer fills the slot in the finished image.
@@ -146,6 +147,9 @@ void finish_search(bool selected) {
         rtc::resume_start();
         pwrbtn::start();
         smc::start();
+        // Not before the startup disk is found. A freeze before that would come back at every start,
+        // and the Pi would restart forever instead of showing where it stopped.
+        watchdog::start();
     }
 
     // Release deferred SD devices once startup disk numbering is settled.

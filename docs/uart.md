@@ -26,6 +26,8 @@ Verbose logging can slow startup. After debugging, add `quiet` back and set `uar
 
 After a kernel panic, the Pi restarts on its own, as a Mac does. **Record the serial port to keep the panic report.** It is printed before the restart, even with `quiet`, and isn’t saved to disk.
 
+If macOS stops without a panic, the Pi’s hardware watchdog restarts it after 15 seconds, without a report. It starts once the startup disk is found.
+
 ## Use the 40-pin header
 
 In your board’s section of `config.txt`, uncomment both lines below. On the standard Pi 5, also comment out `dtparam=uart0=on`.

@@ -493,6 +493,18 @@ def main():
         dt.children["/device-tree/arm-io"].append(hevc_path)
         dt.children[hevc_path] = []
 
+    # The power manager's watchdog and the interrupt that refills it: system timer channel 3 (GIC SPI 67).
+    watchdog_path = "/device-tree/arm-io/watchdog"
+    dt.nodes[watchdog_path] = {
+        "name": Property("name", b"watchdog\x00"),
+        "compatible": Property("compatible", b"pectin,pi5-watchdog\x00"),
+        "reg": Property("reg", struct.pack("<QQQQ", 0x7d200000, 0x1000, 0x7c003000, 0x1000)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 99, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(watchdog_path)
+    dt.children[watchdog_path] = []
+
     if wifi_irq or wifi_radio:
         # Dedicated BCM2712 WLAN SDHCI. Both Pi 5 DTBs specify SPI 274, level high.
         wifi_path = "/device-tree/arm-io/sdio2"

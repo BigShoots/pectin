@@ -11,7 +11,6 @@
  *   6: SUBMIT_CSD -> structIn (CsdJobReq) -> scalarOut[0]=elapsedUs
  *   7: CACHE_SYNC -> scalarIn[0]=handle
  *  32..36: HEVC decoder, see hevc_uapi.h
- *  37: watchdog for tests, see hevc_guard.hpp
  *  16: SCANOUT_ACQUIRE -> scalarIn[0]=timeout_us -> scalarOut[0]=back index, [1]=back gpuVa,
  *                         [2]=size, [3]=front index  (kIOReturnUnsupported: single buffer only)
  *  17: SCANOUT_FLIP    -> scalarIn[0]=index -> scalarOut[0]=HVS frame counter when armed
@@ -23,7 +22,6 @@
 #include "submission.hpp"
 #include "service_class.hpp"
 #include "vc_mailbox.hpp"
-#include "hevc_guard.hpp"
 #include "hevc_service.hpp"
 #include "vma2_kpi.hpp"
 #include "uart_log.hpp"
@@ -183,7 +181,6 @@ inline uintptr_t uc_owner(const void *self) noexcept {
 void uc_release_bos(void *self, const char *why) noexcept {
     /* First, because the decoder may still write to this client's buffers. */
     pectin::hevc::service::close_owner(uc_owner(self));
-    pectin::hevc::guard::disarm(uc_owner(self));     /* last: a close that hangs must restart */
     display::release_dual_presentation(uc_owner(self));
     display::scanout_release(uc_owner(self));
     const uint32_t n = v3d::release_owner(uc_owner(self));
@@ -249,9 +246,6 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
     switch (selector) {
         case 32u: case 33u: case 34u: case 35u: case 36u:
             return pectin::hevc::service::call(uc_owner(self), selector, *args);
-        case 37u:
-            return pectin::hevc::guard::call(uc_owner(self),
-                client_task(self), *args);
         case PECTIN_GPU_INFO: {  /* GET_INFO */
             if (!args->structureOutput || args->structureOutputSize < sizeof(v3d::DeviceInfo)) {
                 return kIOReturnBadArgument;
