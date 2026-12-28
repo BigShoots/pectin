@@ -27,12 +27,13 @@ using v3d::CodecPin;
 constexpr uint32_t max_sessions=4, max_queue=max_sessions*MH_MAX_BITSTREAMS, history=16;
 constexpr uint32_t map_anywhere=1u, map_read_only=0x1000u;    // kIOMapAnywhere, kIOMapReadOnly
 constexpr uint32_t fifo_bytes=MH_MAX_FIFO*8u, max_stream=16u<<20;
-constexpr uint32_t tiles_at=fifo_bytes*MH_MAX_BITSTREAMS+host_page;     // behind the FIFOs and a page of zeros
+constexpr uint32_t tiles_at=fifo_bytes*MH_MAX_BITSTREAMS+host_page;     // behind the FIFOs and a page of zeros, one page per call
 constexpr uint64_t max_wait_us=10000000u;
 constexpr uint64_t output_limit=64u<<20;    // address space for the surface of a conversion
 constexpr uint32_t abort_safe=2u;           // THREAD_ABORTSAFE: a killed client leaves
 constexpr IOReturn not_permitted=IOReturn(0xe00002e2u);
 static_assert(MH_BITSTREAM_BASE==guard && MH_BITSTREAM_BASE==HFE_MIN_IOVA && sizeof(uint64_t)*MH_MAX_FIFO==65536u);
+static_assert(sizeof(isp::Tile)*isp::max_tiles<=host_page);
 static_assert(uint32_t(MH_MAX_FRAMES)<=uint32_t(HFE_MAX_SLOTS) && uint32_t(MH_MAX_REFS)==uint32_t(HFE_MAX_REFS));
 
 struct Memory { IOMemoryDescriptor *md; uint8_t *cpu; size_t bytes; bool prepared; };
@@ -55,6 +56,14 @@ struct Stream {                         // a bitstream buffer and its one job
     hfe_write one[HFE_PHASE1_WRITES], two[HFE_PHASE2_WRITES];
 };
 struct Result { uint64_t serial; uint32_t state,us; };
+// A conversion call. Nothing in it is shared with the other one, so that one can
+// get its picture ready while the other's is in the camera processor.
+struct Conversion {
+    bool used;
+    hfe_window tiles;
+    uint64_t output;                    // output_limit from here, mapped only while the hardware writes
+    uint64_t asking;                    // since when it waits for its turn, or 0
+};
 struct Session {
     uintptr_t owner;
     uint32_t id, width, height, depth, frames, streams;
@@ -64,10 +73,8 @@ struct Session {
     Result result[history];
     Space space;
     hfe_buffers map;
-    hfe_window source[MH_MAX_BITSTREAMS], fifo[MH_MAX_BITSTREAMS], tiles;
-    uint64_t output;                    // output_limit from here, mapped only during a conversion
-    bool converting;                    // a call is at it. One at a time
-    uint64_t asking;                    // since when it waits for its turn, or 0
+    hfe_window source[MH_MAX_BITSTREAMS], fifo[MH_MAX_BITSTREAMS];
+    Conversion conversion[MH_MAX_CONVERSIONS];
     Memory commands, prediction, coefficients, motion, tables;
     Frame frame[MH_MAX_FRAMES];
     Stream stream[MH_MAX_BITSTREAMS];
@@ -99,7 +106,8 @@ bool first(const Session &s,uint64_t serial) noexcept {
         const auto &e=g.queue[g.head];
         if (e.s!=&s && e.s->stream[e.slot].serial<serial) return false;
     }
-    for (const auto *o:g.session) if (o && o!=&s && o->asking && o->asking<serial) return false;
+    for (const auto *o:g.session) if (o && o!=&s)
+        for (const auto &c:o->conversion) if (c.asking && c.asking<serial) return false;
     return true;
 }
 bool decoder_may() noexcept {
@@ -107,8 +115,9 @@ bool decoder_may() noexcept {
     const auto &e=g.queue[g.head];
     return (!g.converting || g.converting==e.s) && first(*e.s,e.s->stream[e.slot].serial);
 }
-bool converter_may(const Session &s) noexcept {
-    return !g.closers && !g.converting && (!g.decoding || g.decoding==&s) && first(s,s.asking);
+bool converter_may(const Session &s,const Conversion &mine) noexcept {
+    for (const auto &c:s.conversion) if (c.asking && c.asking<mine.asking) return false;
+    return !g.closers && !g.converting && (!g.decoding || g.decoding==&s) && first(s,mine.asking);
 }
 void put(const char *key,uint64_t v) noexcept {
     if (auto *pe=kpi_IOService_getPlatform()) kpi_IORegistryEntry_setPropU64(pe,key,v,64u);
@@ -177,8 +186,10 @@ bool layout(Session &s,const struct hfe_sizes &z,uint64_t &end) noexcept {
     Plan p{s};
     for (uint32_t i=0;i<s.streams;++i) s.source[i]=p.place(s.stream[i].pin.md,0,s.stream[i].bytes,0u,true);
     const auto all=p.place(s.commands.md,0,uint64_t(fifo_bytes)*MH_MAX_BITSTREAMS,0u,true);
-    s.tiles=p.place(s.commands.md,tiles_at,sizeof(isp::Tile)*isp::max_tiles,0u,false);
-    s.output=p.skip(output_limit);
+    for (uint32_t i=0;i<MH_MAX_CONVERSIONS;++i) {
+        s.conversion[i].tiles=p.place(s.commands.md,tiles_at+i*host_page,sizeof(isp::Tile)*isp::max_tiles,0u,false);
+        s.conversion[i].output=p.skip(output_limit);
+    }
     for (uint32_t i=0;i<MH_MAX_BITSTREAMS;++i) s.fifo[i]={all.iova+i*fifo_bytes,fifo_bytes};
     s.map.prediction=p.place(s.prediction.md,0,z.prediction,pte_write,false);
     s.map.coefficients=p.place(s.coefficients.md,0,z.coefficients,pte_write,false);
@@ -258,7 +269,7 @@ IOReturn open_session(uintptr_t owner,const mh_open &in,uint64_t &id) noexcept {
         b.bytes=b.pin.bytes<max_stream ? uint32_t(b.pin.bytes) : max_stream;
     }
     uint64_t end=0;
-    if (!allocate(s->commands,tiles_at+host_page) || !allocate(s->prediction,z.prediction) ||
+    if (!allocate(s->commands,tiles_at+MH_MAX_CONVERSIONS*host_page) || !allocate(s->prediction,z.prediction) ||
         !allocate(s->coefficients,z.coefficients) || !allocate(s->motion,in.frames*up(z.motion,host_page)))
         return fail(kIOReturnNoMemory);
     if (!layout(*s,z,end)) return fail(kIOReturnNoResources);
@@ -373,10 +384,10 @@ struct Surface {
     }
 };
 // The camera processor is ours. Lets it see the surface only as long as it runs.
-Ran fill(Session &s,Surface &o,uint64_t bytes,const isp::Job &j,uint32_t &us) noexcept {
-    auto *pte=reinterpret_cast<uint32_t *>(s.tables.cpu)+s.output/leaf;
+Ran fill(Session &s,uint64_t output,Surface &o,uint64_t bytes,const isp::Job &j,uint32_t &us) noexcept {
+    auto *pte=reinterpret_cast<uint32_t *>(s.tables.cpu)+output/leaf;
     const size_t entries=bytes/leaf*sizeof(uint32_t);
-    const bool mapped=Plan{s}.leaves(o.md,0,bytes,s.output,pte_write);
+    const bool mapped=Plan{s}.leaves(o.md,0,bytes,output,pte_write);
     hw::bus::publish(pte,entries);
     const auto r=mapped ? engine::convert(s.space,j,us) : Ran::refused;
     if (r!=Ran::dead) {
@@ -387,12 +398,12 @@ Ran fill(Session &s,Surface &o,uint64_t bytes,const isp::Job &j,uint32_t &us) no
     o.lost=true;
     return Ran::dead;
 }
-// The session cannot go away meanwhile, and no other call converts for it.
-IOReturn convert(Session &s,task_t task,const mh_convert &c,uint32_t &us,uint64_t &cpu_us) noexcept {
+// The session cannot go away meanwhile, and no other call uses mine.
+IOReturn convert(Session &s,Conversion &mine,task_t task,const mh_convert &c,uint32_t &us,uint64_t &cpu_us) noexcept {
     const auto began=hw::bus::usec();
     isp::Job j{};
     j.picture={s.depth,s.width,s.height,s.map.luma_pitch,c.x,c.y,c.width,c.height,{c.stride[0],c.stride[1]}};
-    auto &tiles=*reinterpret_cast<isp::Tile (*)[isp::max_tiles]>(s.commands.cpu+tiles_at);
+    auto &tiles=*reinterpret_cast<isp::Tile (*)[isp::max_tiles]>(s.commands.cpu+tiles_at+(&mine-s.conversion)*host_page);
     j.count=isp::split(j.picture,tiles);
     if (!j.count) return kIOReturnBadArgument;
     // split() has bounded the height, so this cannot overflow.
@@ -406,9 +417,9 @@ IOReturn convert(Session &s,task_t task,const mh_convert &c,uint32_t &us,uint64_
     if (bytes>output_limit) return kIOReturnBadArgument;
     j.input[0]=s.map.slot[c.frame].luma.iova;
     j.input[1]=s.map.slot[c.frame].chroma.iova;
-    j.output[0]=s.output+c.offset[0];
-    j.output[1]=s.output+c.offset[1];
-    j.tiles=s.tiles.iova;
+    j.output[0]=mine.output+c.offset[0];
+    j.output[1]=mine.output+c.offset[1];
+    j.tiles=mine.tiles.iova;
     Surface o(c.surface,task,bytes);
     if (!o.cpu) return kIOReturnBadArgument;
     hw::bus::publish(tiles,sizeof(tiles));
@@ -417,14 +428,14 @@ IOReturn convert(Session &s,task_t task,const mh_convert &c,uint32_t &us,uint64_
     cpu_us=hw::bus::usec()-began;
     {
         Locked l;
-        s.asking=++g.serial;
+        mine.asking=++g.serial;
         auto r=kIOReturnSuccess;
         for (;;) {
             if (!s.open) r=kIOReturnNotOpen;            // before any sleep: close waits for us
-            if (r || converter_may(s)) break;
+            if (r || converter_may(s,mine)) break;
             if (kpi_IOLockSleep(g.lock,&g.event,abort_safe)!=kThreadAwakened) r=kIOReturnAborted;
         }
-        s.asking=0;
+        mine.asking=0;
         if (r) {
             kpi_IOLockWakeup(g.lock,&g.work,true);      // others may have waited for us
             changed();
@@ -433,7 +444,7 @@ IOReturn convert(Session &s,task_t task,const mh_convert &c,uint32_t &us,uint64_
         g.converting=&s;
     }
     const auto turn=hw::bus::usec();
-    const auto r=fill(s,o,bytes,j,us);
+    const auto r=fill(s,mine.output,o,bytes,j,us);
     {
         Locked l;
         g.converting=nullptr;
@@ -447,22 +458,24 @@ IOReturn convert(Session &s,task_t task,const mh_convert &c,uint32_t &us,uint64_
 }
 IOReturn convert(uintptr_t owner,task_t task,const mh_convert &c,uint64_t &took) noexcept {
     Session *s;
+    Conversion *mine=nullptr;
     {
         Locked l;
         if (!engine::usable()) return kIOReturnOffline;
         if (!(s=find(owner,c.session))) return kIOReturnNotOpen;
         if (c.version!=MH_VERSION || c.frame>=s->frames) return kIOReturnBadArgument;
-        if (s->converting) return kIOReturnBusy;
+        for (auto &x:s->conversion) if (!x.used) mine=&x;
+        if (!mine) return kIOReturnBusy;
         // Neither a picture that is still to come nor one about to be replaced.
         if (s->frame[c.frame].actual!=good || s->frame[c.frame].accepted!=good) return kIOReturnNotReady;
-        s->converting=true;
+        mine->used=true;
         ++s->users;
     }
     uint32_t us=0;
     uint64_t cpu_us=0;
-    const auto r=convert(*s,task,c,us,cpu_us);
+    const auto r=convert(*s,*mine,task,c,us,cpu_us);
     Locked l;
-    s->converting=false;
+    mine->used=false;
     --s->users;
     if (!r) {
         ++g.converted;

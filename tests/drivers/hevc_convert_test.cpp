@@ -61,7 +61,7 @@ struct Surface : Object {
     explicit Surface(size_t n) : memory(new Descriptor(n)) {}
     ~Surface() override { delete memory; }
 };
-constexpr uint32_t width=64, height=64, surface_bytes=1u<<16, surfaces=6;
+constexpr uint32_t width=64, height=64, surface_bytes=1u<<16, surfaces=9;
 Surface *surface[surfaces];
 Surface *of(const void *p) { for (auto *s:surface) if (s->memory->cpu==p) return s; return nullptr; }
 
@@ -70,6 +70,11 @@ std::atomic<Space *> decoding{nullptr}, converting{nullptr};
 std::atomic<bool> dead{false};
 std::atomic<unsigned> starts{0}, together{0}, converted{0};
 std::atomic<int> die_after{-1};
+// For the part that is not random: nothing fails, and the camera processor
+// keeps its picture until it is let go.
+std::atomic<bool> steady{false}, hold{false};
+std::atomic<int> asleep{0};
+std::vector<Surface *> order;           // of the pictures in the camera processor
 uint32_t entry(const Space &s,uint64_t address) {
     CHECK(address>>22<s.count);
     const auto l1=s.l1[address>>22];
@@ -91,11 +96,11 @@ void kpi_IOLockLock(IOLock *l) { reinterpret_cast<pectin_test_lock *>(l)->mutex.
 void kpi_IOLockUnlock(IOLock *l) { reinterpret_cast<pectin_test_lock *>(l)->mutex.unlock(); }
 int kpi_IOLockSleepDeadline(IOLock *lock,void *event,uint64_t deadline,uint32_t kind) {
     auto &l=*reinterpret_cast<pectin_test_lock *>(lock);
-    if (kind==2 && !below(200)) { l.mutex.unlock(); nap(50); l.mutex.lock(); return 2; }    // interrupted
+    if (kind==2 && !steady && !below(200)) { l.mutex.unlock(); nap(50); l.mutex.lock(); return 2; }    // interrupted
     auto &e=l.events[event];
     const auto turn=e.turn;
     const auto woken=[&] { return e.turn!=turn; };      // never without a wake-up, so a lost one shows
-    if (!deadline) { e.wake.wait(l.mutex,woken); return kThreadAwakened; }
+    if (!deadline) { ++asleep; e.wake.wait(l.mutex,woken); --asleep; return kThreadAwakened; }
     return e.wake.wait_until(l.mutex,std::chrono::steady_clock::time_point(std::chrono::nanoseconds(deadline)),woken)
         ? kThreadAwakened : kThreadTimedOut;
 }
@@ -194,7 +199,7 @@ Ran run(Space &s,const hfe_write (&)[HFE_PHASE1_WRITES],const hfe_write (&)[HFE_
     enter(s,decoding,converting);
     nap(300);
     CHECK(decoding.exchange(nullptr)==&s);
-    return below(50) ? Ran::done : Ran::stream;
+    return steady || below(50) ? Ran::done : Ran::stream;
 }
 Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept {
     us=0;
@@ -211,10 +216,12 @@ Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept {
     CHECK(to && to->memory->wired>0 && to->cleaned.exchange(false));
     for (int k=0;k<2;++k) for (uint32_t y=0;y<p.shown_height>>k;++y)
         CHECK(where(s,j.output[k]+y*p.stride[k],true)==base+(j.output[k]-j.output[0])+luma%16384+y*p.stride[k]);
+    if (steady) order.push_back(to);
+    while (hold) nap(50);
     nap(200);
     CHECK(converting.exchange(nullptr)==&s);
     if (die_after>=0 && !die_after--) { dead=true; return Ran::dead; }
-    if (!below(40)) return Ran::refused;
+    if (!steady && !below(40)) return Ran::refused;
     to->written=true;
     ++converted;
     us=100;
@@ -295,33 +302,41 @@ void program(uintptr_t owner,unsigned rounds,uint32_t own) {
             if (stop) break;
             nap(400);
         } });
+        // Take the picture that used a buffer before it is used again. Two threads
+        // do that for pictures that follow each other, as in the plug-in.
         const unsigned pictures=20+below(40);
         uint64_t serial[2]={};
+        std::thread taker[2];
+        const auto take=[&,id](uint64_t job,uint32_t frame,uint32_t to) {
+            uint64_t state=MH_PENDING;
+            while (state==MH_PENDING) {
+                const auto w=call(owner,MH_SEL_WAIT,{id,job,50000},nullptr,0,2);
+                CHECK(w.r==kIOReturnSuccess || w.r==kIOReturnAborted);
+                if (w.r==kIOReturnSuccess) state=w.v[0];
+            }
+            const auto c=request(id,frame,to);
+            if (state==MH_DONE) for (;;) {
+                const unsigned before=starts;
+                const auto r=call(owner,MH_SEL_CONVERT,{},&c,sizeof(c),1);
+                if (dead) break;
+                if (r.r==kIOReturnSuccess) {
+                    CHECK(r.v[0]==100);
+                    for (unsigned was=most,now=starts-before;was<now && !most.compare_exchange_weak(was,now);) {}
+                }
+                if (r.r!=kIOReturnBusy && r.r!=kIOReturnAborted) { CHECK(!r.r || r.r==kIOReturnNotReady); break; }
+                nap(20);
+            }
+        };
         for (unsigned i=0;i<pictures && !dead;++i) {
             const uint32_t slot=i%2, frame=i%6;
-            uint64_t state=MH_PENDING;
-            // Take the picture that used this buffer, as the plug-in does.
-            if (serial[slot]) {
-                while (state==MH_PENDING) {
-                    const auto w=call(owner,MH_SEL_WAIT,{id,serial[slot],50000},nullptr,0,2);
-                    CHECK(w.r==kIOReturnSuccess || w.r==kIOReturnAborted);
-                    if (w.r==kIOReturnSuccess) state=w.v[0];
-                }
-                const auto c=request(id,(i-2)%6,own+1);
-                if (state==MH_DONE) for (;;) {
-                    const unsigned before=starts;
-                    const auto r=call(owner,MH_SEL_CONVERT,{},&c,sizeof(c),1);
-                    if (dead) break;
-                    if (r.r==kIOReturnSuccess) { CHECK(r.v[0]==100); most=std::max<unsigned>(most,starts-before); }
-                    if (r.r!=kIOReturnBusy && r.r!=kIOReturnAborted) { CHECK(!r.r || r.r==kIOReturnNotReady); break; }
-                    nap(20);
-                }
-            }
+            if (taker[slot].joinable()) taker[slot].join();
             const auto s=decode(owner,id,slot,frame);
             if (dead) break;
             CHECK(s.r==kIOReturnSuccess);
             serial[slot]=s.v[0];
+            taker[slot]=std::thread(take,serial[slot],frame,own+1+slot);
         }
+        for (auto &x:taker) if (x.joinable()) x.join();
         if (below(2)) {
             const auto r=call(owner,MH_SEL_CLOSE,{id},nullptr,0,0).r;
             CHECK(r==kIOReturnSuccess);
@@ -332,8 +347,81 @@ void program(uintptr_t owner,unsigned rounds,uint32_t own) {
 }
 void everybody(unsigned rounds) {
     std::thread t[3];
-    for (uint32_t i=0;i<3;++i) t[i]=std::thread(program,uintptr_t(i+1),rounds,1+2*i);
+    for (uint32_t i=0;i<3;++i) t[i]=std::thread(program,uintptr_t(i+1),rounds,1+3*i);
     for (auto &x:t) x.join();
+}
+// ---- two calls for one film, step by step ----
+template <class F> void until(F &&f) { while (!f()) nap(50); }
+void ready(uintptr_t owner,uint64_t id,uint32_t slot,uint32_t frame) {
+    const auto s=decode(owner,id,slot,frame);
+    CHECK(s.r==kIOReturnSuccess);
+    until([&] { return call(owner,MH_SEL_WAIT,{id,s.v[0],0},nullptr,0,2).v[0]==MH_DONE; });
+}
+struct Call {
+    std::atomic<bool> done{false};
+    IOReturn r=0;
+    std::thread thread;
+    Call(uintptr_t owner,uint64_t id,uint32_t frame,uint32_t to) : thread([=,this] {
+        const auto c=request(id,frame,to);
+        r=call(owner,MH_SEL_CONVERT,{},&c,sizeof(c),1).r;
+        done=true;
+    }) {}
+    IOReturn end() { thread.join(); return r; }
+};
+void step_by_step() {
+    steady=true;
+    const int idle=1;                   // the worker of the service, waiting for jobs
+    until([&] { return asleep==idle; });
+    for (const bool crash:{false,true}) {
+        const auto film=open(11), other=open(12);
+        for (uint32_t i=0;i<3;++i) ready(11,film,i%2,i);
+        ready(12,other,0,0);
+        until([&] { return asleep==idle; });
+        order.clear();
+        hold=true;
+        Call one(11,film,0,1);
+        until([] { return converting!=nullptr; });
+        Call two(11,film,1,2);
+        until([&] { return asleep==idle+1; });
+        // Its surface is wired and clean, but the hardware cannot see it yet.
+        CHECK(surface[1]->memory->wired==1 && surface[1]->cleaned && !surface[1]->written);
+        CHECK(order.size()==1 && !one.done && !two.done);
+        const auto c=request(film,2,3);
+        CHECK(call(11,MH_SEL_CONVERT,{},&c,sizeof(c),1).r==kIOReturnBusy);
+        // Another film came later, so it goes last.
+        Call last(12,other,0,4);
+        until([&] { return asleep==idle+2; });
+        if (!crash) {
+            hold=false;
+            CHECK(!one.end() && !two.end() && !last.end());
+            CHECK((order==std::vector<Surface *>{surface[0],surface[1],surface[3]}));
+            hold=true;                  // both places are free again
+            Call three(11,film,2,3), four(11,film,0,1);
+            until([&] { return converting!=nullptr && asleep==idle+1; });
+            ready(11,film,0,4);         // the decoder goes on beside them
+            hold=false;
+            CHECK(!three.end() && !four.end());
+        }
+        if (crash) {
+            // The waiting call leaves at once, the picture in the hardware is
+            // finished first, and only then is the film gone.
+            std::atomic<bool> gone{false};
+            std::thread close([&] { service::close_owner(11); gone=true; });
+            CHECK(two.end()==kIOReturnNotOpen);
+            nap(5000);
+            CHECK(!gone && !one.done && surface[0]->memory->wired==1 && !surface[1]->memory->wired);
+            surface[1]->cleaned=false;
+            hold=false;
+            CHECK(!one.end());
+            close.join();
+            CHECK(!last.end() && (order==std::vector<Surface *>{surface[0],surface[3]}));
+        }
+        service::close_owner(11);
+        service::close_owner(12);
+        for (auto *s:surface) CHECK(s->references==1 && !s->memory->wired && !s->written);
+    }
+    steady=false;
+    std::puts("PASS one film gets a picture ready while the camera processor has the one before, in order, and closes in between");
 }
 }
 int main() {
@@ -351,6 +439,7 @@ int main() {
     std::printf("PASS %u conversions, %u starts beside the other unit, at most %u starts during one call\n",
                 converted.load(),together.load(),most.load());
     CHECK(most<100);    // nobody starves
+    step_by_step();
     die_after=40;
     everybody(1000);
     CHECK(dead);

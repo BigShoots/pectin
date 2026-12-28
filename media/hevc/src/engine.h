@@ -18,9 +18,11 @@ struct mhe_info { uint32_t width, height, depth, full_range; };   // visible siz
 struct mhe_surface { uint32_t id, offset[2], stride[2]; };      // an IOSurface with two planes, bytes in its memory
 struct mhe_client {
     void *context;
-    // All run on the worker thread, in decode order, without any lock held.
-    // make returns an empty picture and where the hardware shall put it: 8 bit
-    // as 420v, 10 bit as x420. drop takes one back that could not be filled.
+    // Without any lock held. emit and software_ run on the worker thread, in
+    // decode order. make returns an empty picture and where the hardware shall
+    // put it: 8 bit as 420v, 10 bit as x420. drop takes one back that is not
+    // shown. Both come from other threads too, perhaps during emit, but never
+    // during software_ and never two of make at once.
     void *(*make)(void *context, const struct mhe_info *info, struct mhe_surface *surface);
     void (*drop)(void *made);
     void (*emit)(void *context, void *token, enum mhe_status status, void *taken, bool asynchronous);

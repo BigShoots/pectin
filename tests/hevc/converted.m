@@ -3,6 +3,7 @@
 //   converted film.mov [pictures]
 #import <AVFoundation/AVFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
+#include <pthread.h>
 #include <time.h>
 #include "sand.h"
 #include "../../drivers/video/hevcfe.h"
@@ -18,7 +19,7 @@
 static struct mhk_buffer frames[MH_MAX_FRAMES * 2 + MH_MAX_BITSTREAMS * 2];
 static struct mh_open now;
 static struct hfe_sizes sizes;
-static CVPixelBufferRef made;       // by the worker thread, for the conversion that follows
+static pthread_mutex_t comparing = PTHREAD_MUTEX_INITIALIZER;    // two conversions can end at once
 static unsigned long compared, different, refused;
 static double call_ms, thread_ms, cpu_ms;
 
@@ -48,6 +49,9 @@ static void compare(const struct mhk *k, const struct mh_convert *c) {
     const double before = ms(CLOCK_THREAD_CPUTIME_ID);
     if (!sand_convert(&p, &o, 0, c->height)) { puts("sand.c refused the frame"); exit(1); }
     cpu_ms += ms(CLOCK_THREAD_CPUTIME_ID) - before;
+    IOSurfaceRef memory = IOSurfaceLookup(c->surface);
+    CVPixelBufferRef made = 0;
+    if (!memory || CVPixelBufferCreateWithIOSurface(0, memory, 0, &made)) { puts("no picture to compare with"); exit(1); }
     CVPixelBufferLockBaseAddress(made, kCVPixelBufferLock_ReadOnly);
     bool same = true;
     for (int plane = 0; plane < 2 && same; plane++) for (uint32_t y = 0; y < c->height >> plane && same; y++) {
@@ -60,6 +64,8 @@ static void compare(const struct mhk *k, const struct mh_convert *c) {
         if (different < 10) printf("picture %lu differs: plane %d, row %u, byte %zu is %02x instead of %02x\n", compared, plane, y, x, b[x], a[x]);
     }
     CVPixelBufferUnlockBaseAddress(made, kCVPixelBufferLock_ReadOnly);
+    CFRelease(made);
+    CFRelease(memory);
     free(mine);
     compared++;
     different += !same;
@@ -67,10 +73,14 @@ static void compare(const struct mhk *k, const struct mh_convert *c) {
 enum mhk_result mhk_convert(const struct mhk *k, const struct mh_convert *c) {
     const double wall = ms(CLOCK_UPTIME_RAW), cpu = ms(CLOCK_THREAD_CPUTIME_ID);
     const enum mhk_result r = kernel_convert(k, c);
-    if (r != MHK_OK) { printf("the kernel refused a conversion of %ux%u\n", c->width, c->height); refused++; return r; }
-    call_ms += ms(CLOCK_UPTIME_RAW) - wall;
-    thread_ms += ms(CLOCK_THREAD_CPUTIME_ID) - cpu;
-    compare(k, c);
+    const double call = ms(CLOCK_UPTIME_RAW) - wall, thread = ms(CLOCK_THREAD_CPUTIME_ID) - cpu;
+    pthread_mutex_lock(&comparing);
+    if (r == MHK_OK) {
+        call_ms += call;
+        thread_ms += thread;
+        compare(k, c);
+    } else { printf("the kernel refused a conversion of %ux%u\n", c->width, c->height); refused++; }
+    pthread_mutex_unlock(&comparing);
     return r;
 }
 
@@ -89,7 +99,7 @@ static void *make(void *context, const struct mhe_info *i, struct mhe_surface *s
         memset(CVPixelBufferGetBaseAddressOfPlane(b, p), 0xa5, s->stride[p] * CVPixelBufferGetHeightOfPlane(b, p));
     }
     CVPixelBufferUnlockBaseAddress(b, 0);
-    return made = b;
+    return b;
 }
 static void drop(void *p) { CFRelease(p); }
 static void emit(void *context, void *token, enum mhe_status status, void *taken, bool asynchronous) {

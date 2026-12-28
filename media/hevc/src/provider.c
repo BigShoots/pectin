@@ -110,7 +110,7 @@ static CVPixelBufferRef fresh(struct provider *p, OSType format, uint32_t width,
     return 0;
 }
 
-// Worker thread, all of these.
+// On threads of the engine, see mhe_client.
 static void drop(void *made) { CFRelease(made); }
 static void *make_picture(void *context, const struct mhe_info *i, struct mhe_surface *s) {
     CVPixelBufferRef b = fresh(context, format_of(i->depth, i->full_range), i->width, i->height);
