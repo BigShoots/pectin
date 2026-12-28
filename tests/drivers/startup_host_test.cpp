@@ -141,6 +141,11 @@ void bootdev::publish_boot_uuid(uint64_t id) noexcept {
 }
 bool pwrbtn::start() noexcept { return record("button"); }
 bool smc::start() noexcept { return record("smc"); }
+uint32_t bootdev::watchdog_open_timeout() noexcept { return 90; }
+void watchdog::take_over(uint32_t seconds) noexcept {
+    assert(seconds == 90);
+    record("take over");
+}
 void watchdog::start() noexcept { record("watchdog"); }
 void sdhci::root_device_resolved() noexcept { record("release sd"); }
 void hdmi_audio::register_device() noexcept { record("audio"); }
@@ -156,7 +161,7 @@ int main(int argc, char **argv) {
     assert(pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags) == result);
     if (scenario == "normal" || scenario == "unavailable") {
         vector<string_view> once{"check", "host", "tree", "console", "rp1", "mac", "sync", "keystore", "aes", "mailbox",
-                                 "board", "store", "led", "rtc", "nvram", "sd", "nvme"};
+                                 "take over", "board", "store", "led", "rtc", "nvram", "sd", "nvme"};
 #ifdef FILLED_SLOT
         once.push_back("add-on");
 #endif

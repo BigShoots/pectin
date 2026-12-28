@@ -32,14 +32,14 @@ Dog *running;
 void test_not_armed_by_itself() {
     Dog dog;
     dog.schedule(1000);
-    for (int i = 0; i < 5; ++i) dog.tick();
+    for (int i = 0; i < 5; ++i) dog.tick(true);
     assert(dog.ticks() == 5 && !dog.armed() && dog.power().writes.empty());
 }
 
 void test_interrupt() {
     Dog dog;
     dog.timer().values[1] = 0xffffff00u;      // the counter overflows every 71 minutes
-    dog.tick();
+    dog.tick(true);
     const auto &writes = dog.timer().writes;
     assert(writes.size() == 2 && writes[0].offset == kStatus && writes[0].value == kMatch);
     assert(writes[1].offset == kCompare && writes[1].value == 0xffffff00u + 7u + kPeriodUs);
@@ -56,7 +56,7 @@ void test_countdown() {
     // The full countdown first: arming with an old value could reset at once.
     assert(writes.size() == 2 && writes[0].offset == kCountdown && writes[0].value == 0x5a0f0000u);
     assert(writes[1].offset == kControl && writes[1].value == 0x5a000122u && dog.armed());
-    dog.tick();
+    dog.tick(true);
     assert(writes.size() == 3 && writes[2].offset == kCountdown && writes[2].value == 0x5a0f0000u);
 }
 
@@ -65,7 +65,7 @@ void test_stop_is_final() {
     dog.arm();
     dog.stop();
     const auto before = dog.power().writes.size();
-    dog.tick();
+    dog.tick(true);
     dog.arm();
     dog.stop();
     // The countdown isn't touched again and not turned off either.
@@ -88,10 +88,51 @@ void test_stop_is_bounded() {
         const uint32_t waited = running->timer().values[1] - begin;
         assert(waited >= 1000 && waited < 1100);
     };
-    dog.tick();
+    dog.tick(true);
 }
 
 constexpr uint64_t kSecond = 1000000;
+
+void test_already_running() {
+    Dog dog;
+    assert(!dog.running());
+    dog.power().values[kControl / 4] = 0x102u;      // after a normal start
+    assert(!dog.running());
+    dog.power().values[kControl / 4] = 0x122u;
+    assert(dog.running() && !dog.armed());
+    dog.arm();
+    const auto &writes = dog.power().writes;
+    assert(writes.size() == 2 && writes[0].offset == kCountdown && writes[0].value == 0x5a0f0000u);
+    assert(writes[1].offset == kControl && writes[1].value == 0x5a000122u);
+}
+
+// The interrupt runs every 5 seconds. Returns the time of the last refill.
+uint64_t last_refill(Checkins &checkins, uint64_t check_in, uint64_t end) {
+    Dog dog;
+    dog.arm();
+    uint64_t last = 0;
+    for (uint64_t now = 5; now <= end; now += 5) {
+        if (now == check_in) checkins.check_in(now * kSecond);
+        const auto before = dog.power().writes.size();
+        dog.tick(!checkins.never_started(now * kSecond));
+        if (dog.power().writes.size() > before) last = now;
+    }
+    return last;
+}
+
+void test_open_timeout() {
+    Checkins never, in_time, late, unlimited;
+    for (auto *checkins : {&never, &in_time, &late}) checkins->start_by(60 * kSecond);
+    assert(last_refill(never, 0, 300) == 55);
+    assert(last_refill(in_time, 55, 300) == 300);
+    assert(last_refill(late, 70, 300) == 300);          // the countdown hadn't ended yet
+    assert(last_refill(unlimited, 0, 300) == 300);
+    // watchdogd has started once, so the time limit is over for good.
+    in_time.disable();
+    assert(!in_time.never_started(1000 * kSecond));
+    in_time.enable(1000 * kSecond);
+    assert(!in_time.count() && !in_time.never_started(1001 * kSecond));
+}
 
 void test_no_limit_before_the_first_check_in() {
     Checkins checkins;
@@ -138,6 +179,8 @@ int main() {
     test_countdown();
     test_stop_is_final();
     test_stop_is_bounded();
+    test_already_running();
+    test_open_timeout();
     test_no_limit_before_the_first_check_in();
     test_late_check_in();
     test_monitoring_off();

@@ -9,7 +9,7 @@ Watchdog<MmioRegion> dog;
 PlatformHaltFn next_halt;
 
 void interrupt(OSObject *, void *, IOService *, int) noexcept {
-    dog.tick();
+    dog.tick(!never_started());
     enforce_checkins();
 }
 
@@ -24,6 +24,11 @@ int64_t relay(bool enable) noexcept {
     register uint64_t x2 __asm__("x2") = enable ? 1u : 0u;
     __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
     return static_cast<int64_t>(x0);
+}
+
+bool map_registers() noexcept {
+    return (dog.power().valid() || dog.power().map(kPowerPhys, 0x28u)) &&
+           (dog.timer().valid() || dog.timer().map(kTimerPhys, 0x1cu));
 }
 
 bool start_timer() noexcept {
@@ -46,17 +51,29 @@ bool start_timer() noexcept {
 
 }  // namespace
 
+void take_over(uint32_t open_timeout) noexcept {
+    if (!map_registers() || !dog.running()) return;
+    if (open_timeout) start_by(now_usec() + open_timeout * 1000000ull);
+    if (!start_timer()) {
+        klog("[pectin:watchdog] the firmware's countdown can't be refilled: the Pi restarts within 16 s\n");
+        return;
+    }
+    dog.arm();
+    klog("[pectin:watchdog] on since the firmware started: macOS has %u s to start (0: no limit)\n", open_timeout);
+}
+
 void start() noexcept {
-    if (dog.armed()) return;    /* XNU looks for the disk again if it can't mount it */
-    /* XNU calls this pointer to restart or to turn off. ApplePSCI, which asks the firmware, put itself
-     * there the same way. The countdown starts only once the interrupt that refills it has arrived. */
-    next_halt = kpi_PE_halt_restart;
-    if (!next_halt || !dog.power().map(kPowerPhys, 0x28u) || !dog.timer().map(kTimerPhys, 0x1cu) || !start_timer()) {
+    if (next_halt) return;      /* XNU looks for the disk again if it can't mount it */
+    /* The countdown starts only once the interrupt that refills it has arrived. */
+    if (!kpi_PE_halt_restart || !map_registers() || (!dog.armed() && !start_timer())) {
         klog("[pectin:watchdog] off: the Pi won't restart by itself after a freeze\n");
         return;
     }
+    /* XNU calls this pointer to restart or to turn off. ApplePSCI, which asks the firmware, put itself
+     * there the same way. */
+    next_halt = kpi_PE_halt_restart;
     __atomic_store_n(&kpi_PE_halt_restart, halt, __ATOMIC_RELEASE);
-    dog.arm();
+    if (!dog.armed()) dog.arm();
     klog("[pectin:watchdog] on: restarts the Pi 15 s after a freeze\n");
     publish_service();
 }

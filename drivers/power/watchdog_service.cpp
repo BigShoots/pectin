@@ -153,6 +153,10 @@ void publish_service() noexcept {
         kpi_IOService_registerService(node, 0);
 }
 
+void start_by(uint64_t deadline) noexcept { checkins.start_by(deadline); }
+
+bool never_started() noexcept { return checkins.never_started(now_usec()); }
+
 void enforce_checkins() noexcept {
     const uint64_t now = now_usec();
     if (!checkins.overdue(now, {})) return;

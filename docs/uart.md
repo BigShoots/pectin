@@ -26,7 +26,7 @@ Verbose logging can slow startup. After debugging, add `quiet` back and set `uar
 
 After a kernel panic, the Pi restarts on its own, as a Mac does. **Record the serial port to keep the panic report.** It is printed before the restart, even with `quiet`, and isn’t saved to disk.
 
-If macOS stops without a panic, the Pi’s hardware watchdog restarts it after 15 seconds, without a report. It starts once the startup disk is found.
+If macOS stops without a panic, the Pi’s hardware watchdog restarts it after 15 seconds, without a report. It starts once the startup disk is found, or right away if [`config.txt` turns it on](runtime.md#device-trees).
 
 If only the desktop or another important part of macOS stops, Apple’s `watchdogd` handles it, as on a Mac. After about 40 seconds without an answer it ends the desktop, which brings back the login window. If that doesn’t help, the Pi panics after about two minutes and restarts. Unlike on a Mac, drivers that take longer than a minute to start don’t cause a restart. People connect hardware to a Pi that Apple never tested, and one slow driver would restart it over and over.
 

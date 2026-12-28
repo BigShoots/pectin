@@ -101,6 +101,7 @@ void unblock_matching() {
 void discover_board() {
     klog("[pectin:platform] initializing board and storage\n");
     mbox::init();
+    watchdog::take_over(bootdev::watchdog_open_timeout());
     sysinfo::publish();
     nvstore::init();
     // Before the SD driver, which shares the LED's GPIO bank.
@@ -147,8 +148,9 @@ void finish_search(bool selected) {
         rtc::resume_start();
         pwrbtn::start();
         smc::start();
-        // Not before the startup disk is found. A freeze before that would come back at every start,
-        // and the Pi would restart forever instead of showing where it stopped.
+        // Unless config.txt asks for it, not before the startup disk is found. A freeze before that
+        // would come back at every start, and the Pi would restart forever instead of showing where
+        // it stopped.
         watchdog::start();
     }
 

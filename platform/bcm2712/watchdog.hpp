@@ -60,10 +60,13 @@ public:
         (void)timer_.rd32(kStatus);     /* the line is low before the handler returns */
     }
 
-    /* In the interrupt. */
-    void tick() noexcept {
+    /* Whether the firmware has started the countdown. */
+    bool running() noexcept { return power_.rd32(kControl) & kFullReset; }
+
+    /* In the interrupt. Without a refill, the Pi restarts when the countdown ends. */
+    void tick(bool wanted) noexcept {
         schedule(kPeriodUs);
-        if (armed()) refill(false);
+        if (armed() && wanted) refill(false);
         __atomic_fetch_add(&ticks_, 1u, __ATOMIC_RELEASE);
     }
 
@@ -80,7 +83,12 @@ public:
     }
 };
 
-/* Starts the watchdog. */
+/* Refills a countdown that the firmware has started, which config.txt asks for with
+ * kernel_watchdog_timeout or dtparam=watchdog. With an open_timeout other than 0, the refills end after
+ * that many seconds unless watchdogd has checked in. */
+void take_over(uint32_t open_timeout) noexcept;
+
+/* Starts the watchdog if the firmware hasn't, and the service for watchdogd. */
 void start() noexcept;
 
 }  // namespace pectin::watchdog

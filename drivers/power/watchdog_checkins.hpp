@@ -16,7 +16,8 @@ struct Shutdown {
 /* Times are in microseconds. The interrupt reads while watchdogd's thread writes. */
 class Checkins {
     static constexpr uint64_t kSecond = 1000000u;
-    uint64_t last_ = 0, count_ = 0;     /* last_ 0: no limit yet */
+    uint64_t last_ = 0, count_ = 0;     /* last_ 0: watchdogd hasn't started */
+    uint64_t start_by_ = 0;
     bool enabled_ = true;
 
 public:
@@ -28,6 +29,14 @@ public:
     void check_in(uint64_t now) noexcept {
         __atomic_fetch_add(&count_, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&last_, now, __ATOMIC_RELEASE);
+    }
+
+    /* Before the interrupt runs. */
+    void start_by(uint64_t deadline) noexcept { start_by_ = deadline; }
+
+    /* macOS didn't get as far as watchdogd in time. */
+    bool never_started(uint64_t now) const noexcept {
+        return start_by_ && now >= start_by_ && !__atomic_load_n(&last_, __ATOMIC_ACQUIRE);
     }
 
     void disable() noexcept { __atomic_store_n(&enabled_, false, __ATOMIC_RELEASE); }
