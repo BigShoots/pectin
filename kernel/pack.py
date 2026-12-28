@@ -481,20 +481,22 @@ def main():
     dt.children["/device-tree/arm-io"].append(nvme_msi_path)
     dt.children[nvme_msi_path] = []
 
-    # BCM2712 HEVC decoder interrupt provider (GIC SPI 98 = INTID 130). Default-on unless pi5_hevc_irq=0.
+    # BCM2712 interrupt providers of the HEVC decoder (GIC SPI 98 = INTID 130) and of the camera processor
+    # (SPI 72 = INTID 104), which converts its pictures. Default-on unless pi5_hevc_irq=0.
     if "pi5_hevc_irq=0" not in radio_args:
-        hevc_path = "/device-tree/arm-io/hevc"
-        if hevc_path in dt.nodes:
-            raise SystemExit("duplicate HEVC interrupt provider")
-        dt.nodes[hevc_path] = {
-            "name": Property("name", b"hevc\x00"),
-            "compatible": Property("compatible", b"pectin,pi5-hevc\x00"),
-            "reg": Property("reg", struct.pack("<QQQQ", 0x800000, 0x10000, 0x840000, 0x1000)),
-            "interrupt-parent": Property("interrupt-parent", gic_phandle),
-            "interrupts": Property("interrupts", struct.pack("<II", 130, 1)),
-        }
-        dt.children["/device-tree/arm-io"].append(hevc_path)
-        dt.children[hevc_path] = []
+        for name, reg, intid in (("hevc", (0x800000, 0x10000, 0x840000, 0x1000), 130), ("pisp", (0x880000, 0x4000), 104)):
+            path = f"/device-tree/arm-io/{name}"
+            if path in dt.nodes:
+                raise SystemExit(f"duplicate {name} interrupt provider")
+            dt.nodes[path] = {
+                "name": Property("name", name.encode() + b"\x00"),
+                "compatible": Property("compatible", f"pectin,pi5-{name}".encode() + b"\x00"),
+                "reg": Property("reg", struct.pack(f"<{len(reg)}Q", *reg)),
+                "interrupt-parent": Property("interrupt-parent", gic_phandle),
+                "interrupts": Property("interrupts", struct.pack("<II", intid, 1)),
+            }
+            dt.children["/device-tree/arm-io"].append(path)
+            dt.children[path] = []
 
     # The power manager's watchdog and the interrupt that refills it: system timer channel 3 (GIC SPI 67).
     watchdog_path = "/device-tree/arm-io/watchdog"

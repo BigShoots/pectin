@@ -10,7 +10,7 @@
  *   5: SUBMIT_CL  -> structIn (ClJobReq)  -> scalarOut[0]=elapsedUs
  *   6: SUBMIT_CSD -> structIn (CsdJobReq) -> scalarOut[0]=elapsedUs
  *   7: CACHE_SYNC -> scalarIn[0]=handle
- *  32..36: HEVC decoder, see hevc_uapi.h
+ *  32..36, 38: HEVC decoder, see hevc_uapi.h
  *  16: SCANOUT_ACQUIRE -> scalarIn[0]=timeout_us -> scalarOut[0]=back index, [1]=back gpuVa,
  *                         [2]=size, [3]=front index  (kIOReturnUnsupported: single buffer only)
  *  17: SCANOUT_FLIP    -> scalarIn[0]=index -> scalarOut[0]=HVS frame counter when armed
@@ -244,8 +244,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                            IOExternalMethodDispatch *, OSObject *, void *) noexcept {
     if (!args) return kIOReturnBadArgument;
     switch (selector) {
-        case 32u: case 33u: case 34u: case 35u: case 36u:
-            return pectin::hevc::service::call(uc_owner(self), selector, *args);
+        case 32u: case 33u: case 34u: case 35u: case 36u: case 38u:
+            return pectin::hevc::service::call(uc_owner(self), client_task(self), selector, *args);
         case PECTIN_GPU_INFO: {  /* GET_INFO */
             if (!args->structureOutput || args->structureOutputSize < sizeof(v3d::DeviceInfo)) {
                 return kIOReturnBadArgument;

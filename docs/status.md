@@ -26,7 +26,7 @@ On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (
 | --- | --- | --- |
 | Metal | The Pi 5 and CM5 rendered all nine test scenes correctly, and compute results matched the CPU. | Supported features vary by app. The driver reports a subset of Metal capabilities. |
 | Safari | JavaScript and Canvas work. | Browser speed was not measured. |
-| HEVC | Two warm 1080p60 runs dropped 129 of 1,126 frames and 124 of 1,122 frames at the 20.2-second sample. The first launch stalled, advancing only 3.7 seconds in 23.3 seconds. In a test player on the Pi 500+ with the [faster memory setting](memory.md), the 4K Golden Gate wallpaper showed 30 pictures per second, a 1080p60 10-bit video about 55, and two 4K60 10-bit videos about 24 and 15. With the default setting it was 24 to 29, 41, 11 and 16. | The [hardware decoder](../drivers/video/hevc_engine.cpp) runs on BCM2712 boards with up to 16 GB of memory. It skips pictures it has no time for. |
+| HEVC | 4K 10-bit video plays at normal speed in QuickTime Player on the Pi 5, [decoded](../drivers/video/hevc_engine.cpp) and [rearranged](../drivers/video/isp.cpp) in hardware. | 4K at 60 pictures per second isn’t smooth. |
 | HDMI audio | Stereo output at 48 kHz has worked on the Pi 5, and on both ports of the Pi 500+, also after moving the monitor to the other port. | 5.1, 7.1 and two monitors at once are untested. |
 
 ### Music

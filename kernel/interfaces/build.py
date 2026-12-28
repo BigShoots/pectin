@@ -56,6 +56,8 @@ SOURCES = [
     "cpu_report.cpp",
     "hevc_bus.cpp",
     "hevc_irq_bus.cpp",
+    "isp_tiles.cpp",
+    "isp.cpp",
     "hevc_engine.cpp",
     "hevc_service.cpp",
     "hevc_check.c",
@@ -372,7 +374,7 @@ def main() -> None:
         "v3d_service.cpp", "v3d71_hw.cpp",
         "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
         "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
-        "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
+        "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
     }
     active_sources = [s for s in SOURCES if not (native_wifi and s == "cyw43455_debug.cpp")]
     for src_name in (*active_sources, *(NATIVE_WIFI_SOURCES if native_wifi else ())):

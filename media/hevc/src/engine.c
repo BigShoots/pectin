@@ -19,8 +19,8 @@ struct job {
     uint64_t serial, since;         // since: when it was submitted
     uint32_t uses;                  // frames it writes or reads
     uint8_t frame, bitstream;
-    uint32_t full_range;
-    struct sand_picture picture;
+    struct mhe_info info;
+    uint32_t left, top;             // where the visible part begins
     void *taken;
     struct kept *kept;              // the sample itself
     unsigned epoch;
@@ -185,11 +185,11 @@ static enum mhe_status open_session(struct mhe *e, const struct hfe_sps *s) {
                         .frames = frames, .bitstreams = MH_MAX_BITSTREAMS};
     bool good = true;
     for (unsigned i = 0; good && i < frames; i++) {
-        good = mhk_create(&e->kernel, e->sizes.output, &e->frame[i]);
+        good = mhk_create(&e->kernel, e->sizes.output, false, &e->frame[i]);
         o.frame_bo[i] = e->frame[i].handle;
     }
     for (unsigned i = 0; good && i < MH_MAX_BITSTREAMS; i++) {
-        good = mhk_create(&e->kernel, e->sizes.bitstream, &e->bitstream[i]);
+        good = mhk_create(&e->kernel, e->sizes.bitstream, true, &e->bitstream[i]);
         o.bitstream_bo[i] = e->bitstream[i].handle;
     }
     e->open = good && mhk_open(&e->kernel, &o, &e->session);
@@ -317,7 +317,20 @@ static void software_one(struct mhe *e, struct job *j) {         // e->lock not 
 }
 
 // ---- finished pictures: worker thread only, e->lock held on entry and exit ----
-// Waits for the oldest unfinished job and copies its picture out.
+// The camera processor puts the picture into one of the client's. False only if
+// it could not, then the hardware is no use for this stream.
+static bool convert(struct mhe *e, struct job *j) {     // e->lock not held
+    struct mhe_surface s;
+    void *made = e->client.make(e->client.context, &j->info, &s);
+    if (!made) return true;
+    const struct mh_convert c = {.version = MH_VERSION, .session = e->session, .frame = j->frame, .surface = s.id,
+        .x = j->left, .y = j->top, .width = j->info.width, .height = j->info.height,
+        .offset = {s.offset[0], s.offset[1]}, .stride = {s.stride[0], s.stride[1]}};
+    if (mhk_convert(&e->kernel, &c) == MHK_OK) { j->taken = made; return true; }
+    e->client.drop(made);
+    return false;
+}
+// Waits for the oldest unfinished job and takes its picture.
 static void finish_one(struct mhe *e) {
     struct job *j = &e->job[(e->head + e->finished) % JOBS];
     if (j->hardware && j->epoch == e->epoch) {
@@ -330,11 +343,13 @@ static void finish_one(struct mhe *e) {
             if (!e->software) j->overlap = false;
             if (!j->hidden && !j->overlap && !e->closing) {
                 pthread_mutex_unlock(&e->lock);
-                if (mhk_sync(&e->kernel, &e->frame[j->frame]))
-                    j->taken = e->client.take(e->client.context, j->token, &j->picture, j->full_range);
+                struct mh_caps c;
+                if (!convert(e, j)) state = mhk_query(&e->kernel, &c) ? MH_ERROR : MH_DEAD;
                 pthread_mutex_lock(&e->lock);
                 if (!j->taken) j->status = MHE_DAMAGED;
             }
+        }
+        if (state == MH_DONE) {
             e->busy[j->bitstream] = false;
             for (unsigned i = 0; i < MH_MAX_FRAMES; i++) if (j->uses >> i & 1) e->uses[i]--;
             if (++e->good >= GOOD && !e->forever) e->falls = 0;
@@ -537,10 +552,7 @@ static enum mhe_status submit(struct mhe *e, const struct hfe_picture *p, unsign
     describe(s, &i);
     struct job j = {.token = token, .hardware = true, .asynchronous = flags & MHE_ASYNCHRONOUS, .hidden = flags & MHE_HIDDEN || !p->shown,
         .status = p->shown ? MHE_OK : MHE_SKIPPED, .uses = 1u << p->slot, .frame = p->slot,
-        .bitstream = bitstream, .full_range = i.full_range, .kept = k, .overlap = e->overlap && k && k->kind == KEPT_CRA,
-        .picture = {.base = e->frame[p->slot].map, .bytes = e->sizes.output, .pitch = e->sizes.luma_pitch,
-            .chroma = e->sizes.chroma_offset, .depth = i.depth, .x = s->crop[0], .y = s->crop[2],
-            .width = i.width, .height = i.height}};
+        .bitstream = bitstream, .info = i, .left = s->crop[0], .top = s->crop[2], .kept = k, .overlap = e->overlap && k && k->kind == KEPT_CRA};
     for (unsigned r = 0; r < p->ref_count; r++) {
         m->ref_frame[r] = p->ref_slot[r];
         m->ref_poc[r] = p->ref_poc[r];
