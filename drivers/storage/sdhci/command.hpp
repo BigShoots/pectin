@@ -8,13 +8,16 @@ enum Register : uint32_t {
     block = 0x04, argument = 0x08, issue = 0x0c, response = 0x10,
     data = 0x20, present = 0x24, interrupt = 0x30
 };
-enum Event : uint32_t { complete = 1, finished = 2, readable = 32, error = 0x8000 };
+enum Event : uint32_t { complete = 1, finished = 2, writable = 16, readable = 32, error = 0x8000 };
 constexpr uint64_t timeout = 100000, busy_timeout = 500000, block_timeout = 1000000;
+// Normal response types, as the upper half of the issue register has them.
+constexpr uint32_t short_reply = 0x1a, busy_reply = 0x1b, data_reply = 0x3a;
 
 struct Request {
     unsigned index;
     uint32_t parameter, flags;
     unsigned bytes = 0;
+    bool output = false;
 
     constexpr bool busy() const { return (flags & 3) == 3; }
     // CMD12 must be allowed to stop an ongoing transfer.
@@ -26,14 +29,18 @@ struct Request {
         if (bytes) io.wr32(block, 0x17000u | (bytes & 0xfff));
         io.wr32(argument, parameter);
         const uint32_t code = ((index & 63) << 24) | ((flags & 255) << 16);
-        io.wr32(issue, code | (bytes ? 0x10u : 0));
+        io.wr32(issue, code | (bytes && !output ? 0x10u : 0));
     }
 };
 
 // The same request encoding is also used for CMD19 tuning, where the
 // controller consumes the data itself and the caller polls only BRR.
 constexpr Request read(unsigned index, uint32_t parameter, unsigned bytes) {
-    return {index, parameter, 0x3a, bytes};
+    return {index, parameter, data_reply, bytes};
+}
+
+constexpr Request write(unsigned index, uint32_t parameter, unsigned bytes) {
+    return {index, parameter, data_reply, bytes, true};
 }
 
 template<class IO, class Host>
@@ -56,6 +63,13 @@ bool execute(IO &io, Host &host, Request request, uint32_t *reply, uint8_t *payl
     };
 
     if (!await(complete, request.index ? timeout : 10000, request.bytes ? 0 : 256)) return false;
+    if (request.output) {
+        if (reply) *reply = io.rd32(response);
+        if (!await(writable, block_timeout, 0)) return false;
+        host.send(payload, request.bytes);
+        // The card is busy until it has carried out the write.
+        return await(finished, block_timeout + timeout, 0) && host.available(2);
+    }
     if (request.bytes) {
         if (!await(readable, block_timeout, 0)) return false;
         host.receive(payload, request.bytes);

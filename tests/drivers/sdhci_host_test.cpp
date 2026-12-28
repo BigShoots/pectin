@@ -141,7 +141,8 @@ static void descriptors() {
 struct CardProtocol {
     unsigned stop, result;
     unsigned polls{}, writes{}, resets{}, inhibits{}, reads{}, received{}, expired{};
-    unsigned mask{}, last{}, request{};
+    unsigned mask{}, last{}, request{}, sent{};
+    bool output{};
     void wr32(unsigned offset, unsigned value) {
         ++writes;
         switch (offset) {
@@ -167,11 +168,12 @@ struct CardProtocol {
     unsigned poll(unsigned event, uint64_t usec, unsigned spins) {
         ++polls;
         if (event == 1) {
-            assert(spins == (request & 16 ? 0u : 256u));
+            assert(spins == (output || request & 16 ? 0u : 256u));
             assert(usec == (request >> 24 ? 100000u : 10000u));
         } else {
             assert(!spins);
-            const auto time = event == 32 ? 1000000u : request & 16 ? 100000u : 500000u;
+            const auto time = event == 32 || event == 16 ? 1000000u :
+                              output ? 1100000u : request & 16 ? 100000u : 500000u;
             assert(usec == time);
         }
         return polls == stop ? result : event | 0x40;
@@ -179,6 +181,10 @@ struct CardProtocol {
     void receive(uint8_t *data, unsigned count) {
         assert(data && (count == 64 || count == 8));
         received += count;
+    }
+    void send(const uint8_t *data, unsigned count) {
+        assert(data && polls == 2);
+        sent += count;
     }
 };
 
@@ -213,6 +219,17 @@ static void card_commands() {
             assert(card.resets == (stop > 0 && stop <= 3));
             if (stop) assert(card.request == 0x063a0010);
         }
+    }
+    for (unsigned i = 0; i < 10; ++i) {
+        unsigned stop = i / 2;
+        CardProtocol card{stop, i & 1 ? 0x8013u : 0u};
+        card.output = true;
+        uint8_t data[64]{};
+        uint32_t reply = 0;
+        assert(command::execute(card, card, command::write(49,0x1234,64), &reply, data) == (stop > 3));
+        assert(card.mask == 3 && card.sent == (stop > 2 ? 64 : 0) && !card.received);
+        assert(reply == (stop > 1) && card.resets == (stop > 0 && stop <= 3));
+        if (stop) assert(card.request == 0x313a0000);
     }
 }
 
