@@ -228,7 +228,7 @@ bool suitable() noexcept {
 bool healthy() noexcept {
     mbox::Telemetry t;
     mbox::query_telemetry(t);
-    return is_bcm2712_board(t.board_rev) && t.temp_millic && t.temp_millic<75000u && !(t.throttled&0xffffu);
+    return is_bcm2712_board(t.board_rev) && t.temp_millic && t.temp_millic<75000u;
 }
 bool start() noexcept {
     if (!usable()) return false;
@@ -289,7 +289,7 @@ Ran run(Space &s,const hfe_write (&one)[HFE_PHASE1_WRITES],const hfe_write (&two
         uint32_t commands,Took &t) noexcept {
     t={0,0,0,0};
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return Ran::dead;
-    // Heat, under-voltage or throttling only refuse this job. A lost clock is final.
+    // Heat only refuses this job. A lost clock is final.
     if (!mbox::hevc_clocks_live() || !fit()) { MUST(mbox::hevc_clocks_owned()); return Ran::refused; }
     {
         Gate g;

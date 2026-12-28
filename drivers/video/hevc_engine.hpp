@@ -31,7 +31,7 @@ struct Took { uint32_t entropy,rebuild,total,status; };  // microseconds
 namespace engine {
 [[nodiscard]] bool usable() noexcept;       // not dead, board and boot arguments fit
 [[nodiscard]] bool suitable() noexcept;     // the board this was proven on
-[[nodiscard]] bool healthy() noexcept;      // cool, and no active power warning
+[[nodiscard]] bool healthy() noexcept;      // cool enough
 [[nodiscard]] bool start() noexcept;        // once per boot, then just usable()
 [[nodiscard]] bool isolate(Space &) noexcept;
 // Converts one picture. The caller has just mapped the output and unmaps it with
