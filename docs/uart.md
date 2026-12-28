@@ -24,7 +24,7 @@ Verbose logging can slow startup. After debugging, add `quiet` back and set `uar
 
 ## Read a kernel panic
 
-After a kernel panic, the Pi restarts by itself. **Record the serial port to keep the panic report.** It is printed even with `quiet`, but isn’t saved to disk.
+After a kernel panic, the Pi restarts by itself. macOS then saves the report in `/Library/Logs/DiagnosticReports`, as on a Mac. If macOS doesn’t start again or you turn off the power, only the serial port has the report. It is printed there even with `quiet`.
 
 If macOS stops completely, the hardware watchdog restarts the Pi after 15 seconds, without a report. If only the desktop stops, macOS returns to the login window after about 40 seconds.
 

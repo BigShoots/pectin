@@ -98,6 +98,35 @@ class BootArguments:
         ).ljust(4096, b"\0")
 
 
+def keep_panic_log(pram_reg, record, copy, size):
+    """Stage 1: move a panic log out of /pram, which macOS clears when it starts. record is the
+    /chosen property that says where the copy lies. Its 16 bytes stay zero without a log."""
+    if pram_reg % 4 or record % 4 or copy % 64 or size % 64:
+        raise ValueError("Unaligned panic log")
+    return f"""
+    ldr     x9, ={pram_reg:#x}
+    ldp     w13, w10, [x9]
+    orr     x13, x13, x10, lsl #32
+    ldr     w11, [x13]
+    ldr     w12, =0x46554e4b          /* embedded_panic_header magic */
+    cmp     w11, w12
+    b.ne    panic_log_done
+    mov     x0, x13
+    ldr     x1, ={copy:#x}
+    ldr     x2, ={size:#x}
+    bl      copy64
+    str     wzr, [x13]
+    ldr     x9, ={record:#x}
+    ldr     w10, ={copy:#x}
+    str     w10, [x9]
+    ldr     w10, ={size:#x}
+    str     w10, [x9, #8]
+    adr     x0, msg_panic_log
+    bl      puts
+panic_log_done:
+"""
+
+
 class ImageLayout:
     """Plan payload offsets before assembling the prefix that refers to them."""
 

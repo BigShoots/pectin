@@ -15,6 +15,7 @@
 #include "v3d_service.hpp"
 #include "nvme_bcm2712.hpp"
 #include "nvstore_ean.hpp"
+#include "panic_log.hpp"
 #include "power_supply.hpp"
 #include "pwrbtn_bcm2712.hpp"
 #include "act_led.hpp"
@@ -157,6 +158,7 @@ void finish_search(bool selected) {
     sdhci::root_device_resolved();
     if (!selected) return;
 
+    panic_log::publish();
     hdmi_audio::register_device();
     cam::init();
     usb::port::start();

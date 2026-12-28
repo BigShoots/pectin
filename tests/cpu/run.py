@@ -5,9 +5,13 @@ import os
 import selectors
 import time
 import subprocess
+import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(root))
+from kernel.image import keep_panic_log
+
 shim = root / "kernel/shim"
 translation = root / "kernel/translation"
 tests = root / "tests/cpu"
@@ -77,6 +81,14 @@ def device_memory(work):
     return run(image, "virt", b"PASS emulated access to device memory\n", 10)
 
 
+def panic_log(work):
+    image, source = work / "panic_log.elf", work / "keep.S"
+    source.write_text(keep_panic_log(0x48200004, 0x4820002c, 0x42d00000, 0x100000))
+    subprocess.run([*compiler, "-I", work, "-Wl,-Ttext=0x40080000,--no-warn-rwx-segments", tests / "panic_log.S",
+                    "-o", image], check=True)
+    return run(image, "virt", b"PASS panic log kept once\n", 10, "-m", "1G")
+
+
 with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor() as pool:
-    for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path, emulation, device_memory)):
+    for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path, emulation, device_memory, panic_log)):
         print(result)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 if os.environ.get("PECTIN_PROBES_DIR"): sys.path.insert(0, os.environ["PECTIN_PROBES_DIR"])
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from image import BootArguments, ImageLayout, align64
+from image import BootArguments, ImageLayout, align64, keep_panic_log
 from appledt import DeviceTree, Property
 from usb_bridge import add_usb_bridge
 from nvram import NVRAMBootSpec, empty_bank
@@ -28,6 +28,7 @@ VC_MBOX_PA      = 0x107c013880
 
 EL2_PA    = 0x40080000
 EL2_BYTES = 64 * 1024
+PANIC_LOG_PA = 0x42D00000  # copy of the last panic log
 WIFI_FW_PA = 0x42E00000
 BT_HCD_PA = 0x42EF0000
 RADIO_FW_LIMIT = 0x42F00000
@@ -133,9 +134,9 @@ def main():
     dram_size = managed_mem + PANIC_SIZE
     assert panic_pa % 0x4000 == 0 and panic_pa + PANIC_SIZE == fb_fallback_pa
     # The incoming firmware FDT and the splash are below EL2_PA. XNU manages
-    # memory from PHYS_BASE. Keep the two radio extents strictly disjoint.
-    if not (EL2_PA + EL2_BYTES <= WIFI_FW_PA < BT_HCD_PA < RADIO_FW_LIMIT <= PHYS_BASE
-            <= panic_pa < fb_fallback_pa and RADIO_FW_LIMIT <= DT_PA):
+    # memory from PHYS_BASE. Keep the panic log and the two radio extents strictly disjoint.
+    if not (EL2_PA + EL2_BYTES <= PANIC_LOG_PA < PANIC_LOG_PA + PANIC_SIZE <= WIFI_FW_PA < BT_HCD_PA
+            < RADIO_FW_LIMIT <= PHYS_BASE <= panic_pa < fb_fallback_pa and RADIO_FW_LIMIT <= DT_PA):
         raise SystemExit("Radio firmware reservation intersects the boot memory layout")
     hcd_payload, hcd_descriptor = load_bluetooth_hcd()
     print(f"[pectin:pack] Bluetooth HCD: PA={BT_HCD_PA:#x}, bytes={len(hcd_payload)}, "
@@ -413,7 +414,7 @@ def main():
     # as soon as IODeviceTree:/product/util exists. DumpPanic then asks for the NVMe panic-log
     # namespace service, which no driver publishes, and _os_crash()es every launch (KeepAlive
     # Crashed=true -> every 2 min). Without the node it searches IOMedia for a panic-log
-    # partition, finds none and carries on, as on hardware without that storage.
+    # partition, which panic_log.cpp shows after a panic.
     if dt.detach("/device-tree/product/util"):
         print("[pectin:pack] DT: dropped /product/util (no AVP util storage on Pi 5)")
     if args.boot_uuid:
@@ -619,6 +620,7 @@ def main():
     # (cmdline.txt of the boot partition) and /chosen/bootloader boot-mode from it to find the
     # startup drive.
     dt.put("/device-tree/chosen", "firmware-fdt", bytes(16))
+    dt.put("/device-tree/chosen", "pectin-panic-log", bytes(16))
     dt.put("/device-tree/chosen", "pi5-bluetooth-hcd", hcd_descriptor)
     if wifi_descriptor:
         dt.put("/device-tree/chosen", "pi5-wifi-firmware", wifi_descriptor)
@@ -635,6 +637,8 @@ def main():
     off_fdt, length = dt_offs["/device-tree/chosen/firmware-fdt"]
     if off_fdt % 4 or dt_blob[off_fdt:off_fdt + length] != bytes(16):
         raise ValueError("Invalid firmware device tree reservation")
+    panic_log_asm = keep_panic_log(DT_PA + dt_offs["/device-tree/pram/reg"][0],
+                                   DT_PA + dt_offs["/device-tree/chosen/pectin-panic-log"][0], PANIC_LOG_PA, PANIC_SIZE)
     (WORK / "vma2_pi5.dt").write_bytes(dt_blob)
     print(f"[pectin:pack] DT: /chosen/firmware-fdt @+{hex(off_fdt)} (Stage-1 records the firmware FDT from x0)")
     fdt_patch_asm = f"""
@@ -1334,6 +1338,7 @@ serial_copy:
     cbnz    w11, serial_copy
 serial_done:
 {memsize_patch_asm}
+{panic_log_asm}
     adr     x0, msg_copy_kc
     bl      puts
 {layout.transfer("kernel", KC_PA, DT_PA)}
@@ -1507,6 +1512,7 @@ msg_jump:    .asciz "[pectin:boot] Entering EL2 at {EL2_PA:#x}\\r\\n"
 msg_fdt_ok:  .asciz "[pectin:boot] Firmware device tree recorded for startup drive selection\\r\\n"
 msg_tb_24:   .asciz "[pectin:boot] System counter 24 MHz (Apple timebase)\\r\\n"
 msg_tb_other: .asciz "[pectin:boot] System counter is not 24 MHz: DT follows CNTFRQ_EL0 (Swift sleeps need the 24 MHz armstub)\\r\\n"
+msg_panic_log: .asciz "[pectin:boot] Kept the panic log for macOS\\r\\n"
 msg_fdt_none: .asciz "[pectin:boot] No firmware device tree in x0 (startup drive by rd= order)\\r\\n"
 msg_dram_2g:  .asciz "[pectin:boot] Dynamic DRAM: 2 GB configured from OTP board rev\\r\\n"
 msg_dram_4g:  .asciz "[pectin:boot] Dynamic DRAM: 4 GB configured from OTP board rev\\r\\n"

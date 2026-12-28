@@ -83,6 +83,7 @@ SOURCES = [
     "watchdog_service.cpp",
     "smc_pi5.cpp",
     "boot_device.cpp",
+    "panic_log.cpp",
     "header.cpp",
     "rp1_msi.cpp",
     "pl011.cpp",
