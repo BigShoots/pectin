@@ -47,7 +47,8 @@ uint32_t word(uint64_t pa) {
 std::recursive_mutex chip;
 std::map<uint32_t,uint32_t> regs;
 std::vector<uint32_t> seen;                     // the display's windows as its cache knows them
-unsigned busy=0, flushes=0;
+uint64_t busy_until=0;                         // a flush takes 2 us, however often it is asked about
+unsigned flushes=0;
 bool cache_flushed=false;
 uint32_t info=0x20804774u;
 std::mutex gate;
@@ -102,7 +103,8 @@ void barrier() noexcept { std::atomic_thread_fence(std::memory_order_seq_cst); }
 uint32_t read(Reg r) noexcept {
     CHECK(inside);
     std::lock_guard l(chip);
-    if (busy && !--busy) {
+    if (busy_until && usec()>=busy_until) {
+        busy_until=0;
         reg(Reg::shared)&=~4u;
         reg(Reg::control)&=~128u;
         reg(Reg::control4)&=~128u;
@@ -116,12 +118,12 @@ void write(Reg r,uint32_t v) noexcept {
         CHECK(v==3u);
         reg(r)=0x80000005u;
         cache_flushed=true;
-        busy=3;
+        busy_until=usec()+2;
     } else if (r==Reg::control || r==Reg::control4) {
         constexpr uint32_t faults=1u<<27|1u<<20|1u<<12;
         const uint32_t kept=reg(r)&faults&~v;
         reg(r)=(v&~(faults|4u))|kept|(v&4u ? 128u : 0u);
-        busy=3;
+        busy_until=usec()+2;
         if (r==Reg::control4 && v&1u) {
             CHECK(cache_flushed && v&4u);
             walk();
