@@ -148,9 +148,8 @@ void finish_search(bool selected) {
         rtc::resume_start();
         pwrbtn::start();
         smc::start();
-        // Unless config.txt asks for it, not before the startup disk is found. A freeze before that
-        // would come back at every start, and the Pi would restart forever instead of showing where
-        // it stopped.
+        // Not earlier, unless config.txt asks for it: a freeze during startup would restart the Pi
+        // forever instead of showing where it stopped.
         watchdog::start();
     }
 

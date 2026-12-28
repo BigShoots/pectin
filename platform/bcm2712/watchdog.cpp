@@ -69,8 +69,7 @@ void start() noexcept {
         klog("[pectin:watchdog] off: the Pi won't restart by itself after a freeze\n");
         return;
     }
-    /* XNU calls this pointer to restart or to turn off. ApplePSCI, which asks the firmware, put itself
-     * there the same way. */
+    /* XNU calls this pointer to restart or to turn off. */
     next_halt = kpi_PE_halt_restart;
     __atomic_store_n(&kpi_PE_halt_restart, halt, __ATOMIC_RELEASE);
     if (!dog.armed()) dog.arm();

@@ -57,9 +57,8 @@ IOReturn call(void *, uint32_t selector, IOExternalMethodArguments *args, IOExte
             args->scalarOutput[0] = 0u;
             return kIOReturnSuccess;
         case kWaitsForDrivers: {
-            /* On a Mac, watchdogd also panics if drivers are still starting after 60 seconds. Off here:
-             * people connect hardware to a Pi that Apple never tested, and one slow driver would
-             * restart it over and over. */
+            /* Whether to panic if drivers are still starting after 60 seconds. Not on a Pi: hardware
+             * that Apple never tested could restart it over and over. */
             if (!args->structureOutput || args->structureOutputSize != 2u) return kIOReturnBadArgument;
             auto *answer = static_cast<uint8_t *>(args->structureOutput);
             answer[0] = answer[1] = 0u;
@@ -146,8 +145,8 @@ void publish_service() noexcept {
         return;
     }
     kpi_IORegistryEntry_setName(node, "IOWatchdog", nullptr);
-    /* watchdogd aborts at startup without the chip that controls a Mac's power. It must exist before
-     * launchd sees the service, so it is the same entry: on the Pi one block controls both. */
+    /* watchdogd aborts without an entry for the chip that controls a Mac's power. On the Pi, the
+     * same block does both. */
     kpi_IORegistryEntry_setPropU64(node, "IOPMUPrimary", 1u, 32u);
     if (kpi_IOService_attach(node, resources) && kpi_IOService_start(node, resources))
         kpi_IOService_registerService(node, 0);

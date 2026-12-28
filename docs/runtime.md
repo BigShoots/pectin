@@ -47,7 +47,7 @@ The external PCIe link runs at up to Gen 2 by default, as on Raspberry Pi OS. Ad
 
 To charge a rechargeable clock battery, add `dtparam=rtc_bbat_vchg=` with the charging voltage in microvolts to `config.txt`, for example `3000000`. pectin applies it when the clock starts, as Raspberry Pi OS does. Without the setting, or with `0`, the charger stays off. Do not enable it for a battery that is not rechargeable.
 
-To restart the Pi if macOS doesn’t start in time, add `kernel_watchdog_timeout=` with a number of seconds to `config.txt`, as on Raspberry Pi OS. The firmware then starts the hardware watchdog before macOS, and the Pi restarts if Apple’s `watchdogd` isn’t running by then. `dtparam=watchdog=on` also starts it early, but without a time limit.
+The hardware watchdog starts once macOS has found the startup disk. To start it earlier, set [`kernel_watchdog_timeout`](https://www.raspberrypi.com/documentation/computers/config_txt.html#kernel_watchdog_timeout) or `dtparam=watchdog=on` in `config.txt`.
 
 macOS reads the time as a clock that never goes back plus an offset. A Mac keeps the offset next to that clock, where both survive a restart. The clock chip of the Raspberry Pi has no place for it, so Pectin keeps it in the register for the alarm time and leaves the alarm off. The register lasts as long as the time does: both are lost without power, unless a clock battery is connected. Without the offset, a start after a power loss would be followed by one that is years ahead. The startup drive can’t be read yet when the clock starts, so it only holds the offset while a scheduled start needs the register.
 

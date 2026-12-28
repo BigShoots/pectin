@@ -74,8 +74,8 @@ uint32_t pcie1_link_speed() noexcept;
  * which config.txt sets with dtparam=rtc_bbat_vchg. False when the tree does not say. */
 bool rtc_charge_microvolts(uint32_t &microvolts) noexcept;
 
-/* Seconds macOS has to start before the Pi restarts, from watchdog.open_timeout on the command line.
- * The firmware adds it for kernel_watchdog_timeout in config.txt. 0: no limit. */
+/* Seconds macOS has to start, from kernel_watchdog_timeout in config.txt. The firmware puts it on the
+ * command line. 0: no limit. */
 uint32_t watchdog_open_timeout() noexcept;
 
 /* True if cmdline.txt on the boot partition named the startup partition (root=PARTUUID=...). */

@@ -1,9 +1,6 @@
 #pragma once
-/* The hardware watchdog of the Raspberry Pi 5: it restarts the board when macOS stops completely.
- *
- * The power manager counts down from 15 seconds and resets the chip at zero. As on a Mac, an
- * interrupt refills the countdown at regular intervals, not a thread, so a busy kernel can't miss
- * it. The interrupt comes from a compare channel of the BCM2712 system timer. */
+/* The power manager counts down from 15 seconds and resets the chip at zero. A system timer interrupt
+ * refills the countdown, not a thread, so a busy kernel can't miss it. */
 
 #include <stdint.h>
 
@@ -18,8 +15,7 @@ inline constexpr uint32_t kActionMask = 0x30u;
 inline constexpr uint32_t kFullReset = 0x20u;
 inline constexpr uint32_t kLimit = 15u << 16;
 
-/* System timer at 1 MHz. Channel 3 is free. XNU's PL031 driver, which reads this page as its clock,
- * writes to channels 0 and 1. */
+/* System timer at 1 MHz. Channel 3 is free. XNU's PL031 driver writes to channels 0 and 1. */
 inline constexpr uint64_t kTimerPhys = 0x107c003000ULL;
 inline constexpr uint32_t kStatus = 0x00u;            /* write 1 to clear a match */
 inline constexpr uint32_t kCounter = 0x04u;
@@ -72,10 +68,8 @@ public:
 
     void arm() noexcept { refill(true); }
 
-    /* Before the firmware restarts the board or turns it off. It uses the same countdown with a few
-     * microseconds, and a refill from another core would put that off. The countdown keeps running,
-     * so the board also restarts if the firmware never gets there. A core that failed during a
-     * refill must not hold this up. */
+    /* Before the firmware restarts the board or turns it off with the same countdown: a refill would
+     * put that off. Doesn't wait forever for a core that failed during a refill. */
     void stop() noexcept {
         __atomic_store_n(&stopped_, true, __ATOMIC_SEQ_CST);
         const uint32_t begin = timer_.rd32(kCounter);
@@ -83,9 +77,8 @@ public:
     }
 };
 
-/* Refills a countdown that the firmware has started, which config.txt asks for with
- * kernel_watchdog_timeout or dtparam=watchdog. With an open_timeout other than 0, the refills end after
- * that many seconds unless watchdogd has checked in. */
+/* Refills a countdown that the firmware has started because of config.txt. Unless open_timeout is 0,
+ * the refills end after that many seconds if watchdogd hasn't checked in. */
 void take_over(uint32_t open_timeout) noexcept;
 
 /* Starts the watchdog if the firmware hasn't, and the service for watchdogd. */

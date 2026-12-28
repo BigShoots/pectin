@@ -1,6 +1,6 @@
 #pragma once
-/* When macOS counts as frozen although the kernel still runs: watchdogd checks in every 10 seconds
- * and has 90. The limits are those of Apple's driver. */
+/* When macOS counts as frozen although the kernel still runs. watchdogd checks in every 10 seconds.
+ * The limits are those of Apple's driver. */
 
 #include <stdint.h>
 
