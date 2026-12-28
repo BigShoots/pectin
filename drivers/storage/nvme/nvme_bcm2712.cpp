@@ -2006,6 +2006,7 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
                 set_prop_u64_data(dev, "subsystem-id", drv->info.subsys_id);
             }
             kpi_IORegistryEntry_setPropU64(dev, "IOPCIExpressLinkStatus", drv->info.link_status, 32u);
+            kpi_IORegistryEntry_setPropBool(dev, "IOPCIMSIMode", true);   // NVMe only runs with MSI-X
             static constexpr char kSlotName[] = "Built In";
             set_prop_data(dev, "AAPL,slot-name", kSlotName, static_cast<uint32_t>(sizeof(kSlotName)));
             const uint8_t built_in = 1u;
