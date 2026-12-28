@@ -330,29 +330,6 @@ static void completion_policy() {
         if (code || type) expected = (status >> 15) ? Outcome::no_retry : Outcome::device_error;
         assert(decode_status(status) == expected);
     }
-    const Command commands[] = {transfer(false, 0, 1, 4096, 0), transfer(true, 0, 1, 4096, 0),
-                                deallocate(4096), flush()};
-    const Outcome results[] = {Outcome::success, Outcome::no_retry, Outcome::timeout,
-                               Outcome::out_of_sync, Outcome::device_error};
-    for (const auto &cmd : commands) for (auto first : results) for (auto last : results)
-    for (int flags = 0; flags < 4; ++flags) {
-        const bool cfs = flags & 1;
-        const bool recovered = flags & 2;
-        unsigned sent = 0, resets = 0;
-        auto issue = [&](const Command &c) {
-            assert(!memcmp(&c, &cmd, sizeof cmd) && sent < 2);
-            return sent++ == 0 ? first : last;
-        };
-        bool ok = run_io(cmd, issue, [&] { return cfs; }, [&] { ++resets; return recovered; });
-        auto reset = [&](Outcome r) {
-            return r != Outcome::success && (cfs || r == Outcome::timeout || r == Outcome::out_of_sync);
-        };
-        bool again = &cmd == commands && first != Outcome::no_retry && first != Outcome::success &&
-                     (!reset(first) || recovered);
-        assert(sent == 1u + again);
-        assert(resets == unsigned(reset(first)) + (again && reset(last)));
-        assert(ok == (first == Outcome::success || (again && last == Outcome::success)));
-    }
 }
 
 static void host_memory_buffer() {

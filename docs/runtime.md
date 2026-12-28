@@ -225,6 +225,11 @@ The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes th
 - **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Native delivery then [passed on the reference Pi 5](status.md#interrupts-under-load), so the relay was removed. A board that loses interrupts has no fallback.
 - **Peripheral interrupts go to every running core.** The first core to respond takes each one, so the others can wake for nothing. Sending them all to one core avoids that, but the one Pi 5 startup tried that way hung while resetting the USB startup disk. The USB devices were also connected differently, so the cause is not isolated.
 
+### NVMe
+
+- **Requests don't wait for each other.** Reads and writes return at once, as in Apple's driver, so one program can keep several requests at the drive. It holds up to 32 commands, at most 8 of them from one request, so a large copy leaves room for others.
+- **A drive that hangs is reset.** If a command takes 25 seconds, the driver stops the drive and sends all unfinished commands once more. macOS waits as long for an external NVMe drive on a Mac, then removes it. Pectin keeps it, because macOS may be running from it. The driver has to stop the drive before macOS reuses the memory: a Mac's IOMMU blocks late transfers, but nothing on the Pi does. If the reset fails, the drive goes offline. So far only a simulated drive has hung, not a real one.
+
 ### Add-on drivers
 
 Pectin’s drivers take the place of Xsan in the kernel ([build.py](../kernel/interfaces/build.py)), so a Pi can’t open Xsan volumes.
