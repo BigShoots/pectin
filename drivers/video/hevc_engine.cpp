@@ -1,4 +1,5 @@
 #include "hevc_engine.hpp"
+#include "display_iommu.hpp"
 #include "hevc_bus.hpp"
 #include "hevc_irq_bus.hpp"
 #include "vc_mailbox.hpp"
@@ -14,10 +15,10 @@ using namespace pectin;
 using hw::bus::Reg;
 using hw::bus::read;
 using hw::bus::write;
+using hw::bus::Gate;
+using hw::bus::operating;
+using hw::bus::settle;
 namespace irqbus=hw::irqbus;
-constexpr uint32_t operating=(1u<<26)|(1u<<19)|(1u<<16)|(1u<<11)|3u;
-constexpr uint32_t clear_tlb=4u, clearing=128u, shared_busy=4u;
-constexpr uint32_t c0_disabled=0x80000000u, c0_enabled=0x80000001u;
 constexpr uint32_t single=1u<<31, cap=0x8000000fu;
 constexpr uint32_t debug_c0=0x20804774u, misc_c0=0x80003ffcu;
 constexpr uint32_t enabled_hevc=0x44u, latch=0x11u;
@@ -49,16 +50,9 @@ uint32_t *root=nullptr, *fault=nullptr;
 uint32_t root_page=0, illegal_page=0;
 Space *current=nullptr;
 
-// Decoder and camera processor run at the same time, on two threads. Whoever
-// changes the translation, or judges its registers, holds this.
-IOLock *gate=nullptr;
-struct Gate {
-    Gate() noexcept { kpi_IOLockLock(gate); }
-    ~Gate() noexcept { kpi_IOLockUnlock(gate); }
-};
-
-// No peer on the shared translation cache.
-bool alone() noexcept { return !read(Reg::control4) && !read(Reg::control5); }
+// Nobody else on the shared translation cache, except the display with exactly
+// the setup of display_iommu.cpp.
+bool alone() noexcept { return display::iommu::sound() && !read(Reg::control5); }
 bool table(uint32_t *&cpu,uint32_t &page) noexcept {
     // One contiguous host page, no mapper, kept for this boot.
     auto *d=kpi_IOBufferMemoryDescriptor_withOptions(0x883u,host_page,host_page);
@@ -86,28 +80,16 @@ bool programmed() noexcept {
         read(Reg::cap)==cap && !read(Reg::start) && !read(Reg::end);
 }
 bool translating() noexcept {
-    return read(Reg::control)==operating && read(Reg::shared)==c0_enabled && programmed();
+    return read(Reg::control)==operating && read(Reg::shared)==hw::bus::shared_enabled && programmed();
 }
-// Requests a flush and waits at most 1 ms for it, since the other of the two may
-// be using the unit. Linux flushes under running jobs as well. Done is done:
-// being descheduled meanwhile must not look like a fault, so the clock only
-// counts while the unit still reports busy.
-bool flush(Reg reg,uint32_t value,uint32_t request,uint32_t busy,uint32_t expected) noexcept {
-    write(reg,value);
-    hw::bus::barrier();
-    const uint64_t start=hw::bus::usec();
-    for (;;) {
-        const auto late=hw::bus::usec()-start>=1000;    // before the read it judges
-        const auto v=read(reg);
-        if ((v&~(busy|request))!=expected) return false;    // includes every fault bit
-        if (!(v&busy)) return v==expected;
-        if (late) return false;
-    }
+// Before the first flush. The display may have switched the cache on already.
+bool cache_ready() noexcept {
+    return read(Reg::shared)==(display::iommu::cache_used() ? hw::bus::shared_enabled : hw::bus::shared_disabled);
 }
 // Shared cache first, then IOMMU2, which this also enables the first time.
 bool translate() noexcept {
-    return alone() && flush(Reg::shared,3u,2u,shared_busy,c0_enabled) && programmed() && alone() &&
-        flush(Reg::control,operating|clear_tlb,clear_tlb,clearing,operating) && translating();
+    return alone() && settle(Reg::shared,3u,2u,hw::bus::shared_busy,hw::bus::shared_enabled) && programmed() && alone() &&
+        settle(Reg::control,operating|hw::bus::clear_tlb,hw::bus::clear_tlb,hw::bus::clearing,operating) && translating();
 }
 // The firmware is asked at most once a second while jobs run.
 uint64_t asked=0;
@@ -254,16 +236,18 @@ bool start() noexcept {
     // Up to here a refusal can be repeated later. No decoder access yet.
     if (!healthy()) return false;
     if ((!root && !table(root,root_page)) || (!fault && !table(fault,illegal_page)) ||
-        (!gate && !(gate=kpi_IOLockAlloc())) || !hw::bus::map_once()) return false;
+        !hw::bus::map_once()) return false;
     // Both clocks are requested once per boot. From here every failure is final.
     uint32_t version=0;
     MUST(mbox::hevc_clocks_hold(version,apb));
     MUST(version==0x202u && apb);
-    MUST(mbox::hevc_clocks_live() && isp::untouched() && alone());
+    MUST(mbox::hevc_clocks_live() && isp::untouched());
+    Gate g;
+    MUST(alone());
     // The exact disabled C0 state, so nobody else has ever set up IOMMU2.
     MUST(read(Reg::debug)==debug_c0 && read(Reg::misc)==misc_c0 && !read(Reg::control) && !read(Reg::shoot));
     MUST(!read(Reg::root) && !read(Reg::illegal) && !read(Reg::start));
-    MUST(read(Reg::cap)==0xfffu && read(Reg::end)==0xfffu && read(Reg::shared)==c0_disabled);
+    MUST(read(Reg::cap)==0xfffu && read(Reg::end)==0xfffu && cache_ready());
     MUST(irqbus::apb(apb,60)==0x202u);
     MUST(bind());
     // Enable translation with an empty root table: nothing is reachable.
@@ -274,7 +258,7 @@ bool start() noexcept {
     write(Reg::end,0);
     write(Reg::illegal,single|illegal_page);
     hw::bus::barrier();
-    MUST(programmed() && !read(Reg::control) && read(Reg::shared)==c0_disabled);
+    MUST(programmed() && !read(Reg::control) && cache_ready());
     MUST(translate());
     // Only now can the camera processor reach nothing but what we map.
     MUST(isp::start());

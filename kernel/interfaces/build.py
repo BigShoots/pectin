@@ -71,6 +71,7 @@ SOURCES = [
     "nvme_bcm2712.cpp",
     "v3d71_hw.cpp",
     "v3d_service.cpp",
+    "display_iommu.cpp",
     "display_bcm2712.cpp",
     "hdmi_kms_bcm2712.cpp",
     "hdmi_audio_bcm2712.cpp",
@@ -374,7 +375,7 @@ def main() -> None:
         "v3d_service.cpp", "v3d71_hw.cpp",
         "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
         "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
-        "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
+        "display_iommu.cpp", "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
     }
     active_sources = [s for s in SOURCES if not (native_wifi and s == "cyw43455_debug.cpp")]
     for src_name in (*active_sources, *(NATIVE_WIFI_SOURCES if native_wifi else ())):
