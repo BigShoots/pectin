@@ -168,6 +168,7 @@ IOLock *g_swaps_lock = nullptr;
 AwaitedSwaps g_awaited{};
 SurfaceDisplays g_surface_displays{};
 tint::Displays g_tints{};   /* g_swaps_lock, which tint_wait() sleeps on */
+uint32_t g_refused_film = 0;   /* the same: a film's surface that the display cannot show, until tint_wait() reports it */
 IOLock *g_dual_lock = nullptr;
 uintptr_t g_dual_owner = 0;
 task_t g_dual_task = nullptr;
@@ -1083,6 +1084,15 @@ void set_hdr_white(DisplayState &d, uint64_t scale) noexcept {
 
 /* The caller holds g_swaps_lock. */
 void tints_changed_locked() noexcept { kpi_IOLockWakeup(g_swaps_lock, &g_tints, false); }
+
+/* PectinMetal then keeps films like this one on the GPU. */
+void film_refused(uint32_t sid) noexcept {
+    if (!g_swaps_lock) return;
+    kpi_IOLockLock(g_swaps_lock);
+    g_refused_film = sid;
+    tints_changed_locked();
+    kpi_IOLockUnlock(g_swaps_lock);
+}
 
 /* The desktop and the pointer are converted with one matrix for Night Shift and the color filter, and with the contrast and
  * inversion of Accessibility. The hardware has no matrix that works on linear light. Source `gone`: the client has closed
@@ -2073,6 +2083,7 @@ static bool show_film(DisplayState &d, MfbUcState &st, const uint32_t *in, unsig
     give_back_pictures_locked();
     auto &w = g_film.windows;
     unsigned window = w.none;
+    const bool full = w.free() == w.none;   // the next picture finds room again
     if (bytes) {
         // macOS may show a picture again. It stays where it is, but may have been drawn on.
         if (w.current != w.none && g_film.pictures[w.current].surface == surface) window = write_back(memory, bytes) ? w.current : w.none;
@@ -2098,6 +2109,7 @@ static bool show_film(DisplayState &d, MfbUcState &st, const uint32_t *in, unsig
     watch_pictures();
     kpi_IOLockUnlock(g_film.lock);
     if (shown) st.film_ticket = ticket;
+    else if (!bytes || !full) film_refused(id);
     if (!shown && g_film.refused_format != code) {
         g_film.refused_format = code;
         klog("[pectin:display] film not shown: format 0x%x, %ux%u, output %ux%u\n", code, picture.width, picture.height,
@@ -2153,6 +2165,8 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
         const bool film_only = !d.secondary && swap_layers(d, *st, in, updates, disabled, sids, ticket);
         uint32_t shown = updates & ~disabled;
         for (uint32_t layer = 0; layer < cursor::layer; ++layer) if (!sids[layer]) shown &= ~(1u << layer);
+        for (uint32_t layer = 0; d.secondary && layer < cursor::layer; ++layer)   // it has no plane for a film
+            if (shown >> layer & 1u && film::format(surface_format(*st, sids[layer])).film) film_refused(sids[layer]);
         const auto way = film::route(routed, film_only, shown, d.secondary ? film::Layers{} : g_film.layers);
         // In the two-display way only the desktop, the film and the cursor have a hardware plane.
         if (way.refused) return kIOReturnUnsupported;
@@ -4105,6 +4119,7 @@ int32_t tint_wait(task_t task, uintptr_t owner, const uint32_t (&given_up)[2], u
     kpi_IOLockLock(g_swaps_lock);
     const auto result = tint::wait(g_tints, given_up, display,
         [=] { return owns_dual_presentation(task, __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE)); },
+        [] { return g_refused_film != 0u; },
         [&](uint32_t i) { return connected(*displays[i]) && !__atomic_load_n(&displays[i]->blanked, __ATOMIC_RELAXED); },
         [&](uint32_t i) {
             const auto &d = *displays[i];
@@ -4122,7 +4137,10 @@ int32_t tint_wait(task_t task, uintptr_t owner, const uint32_t (&given_up)[2], u
             const int woken = kpi_IOLockSleepDeadline(g_swaps_lock, &g_tints, now + delta, abort_safe);
             return woken == kThreadAwakened || woken == kThreadTimedOut;
         });
-    if (result == tint::Wait::found) {
+    if (result == tint::Wait::found && display == tint::film) {
+        sid = g_refused_film;
+        g_refused_film = change = 0u;
+    } else if (result == tint::Wait::found) {
         sid = g_tints.display[display].surface;
         change = g_tints.display[display].change;
     }

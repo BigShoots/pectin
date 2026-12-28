@@ -116,6 +116,7 @@ extern uint32_t IOSurfaceGetPixelFormat(void *buffer);
 #include "renderer/compute.h"
 #include "renderer/texture.h"
 #include "renderer/display.h"
+#include "renderer/films.h"
 #include "texture_choice.h"
 #include "desktop.h"
 #include "../../kernel/runtime/addon_slot.h"
@@ -577,6 +578,7 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
      * _rvYccRaw: GBGR422/BGRG422 sample the raw components (R = Cr, G = Y', B = Cb);
      * else RGB through the kr/kb matrix in video or full range (the YCBCR8 formats). */
     uint8_t _rvYccOrder, _rvYccRaw, _rvYccFull;
+    PectinFilm _rvFilm;   /* WindowServer: over a film's IOSurface, on the root */
     float _rvYccKr, _rvYccKb;
     NSUInteger _rvCw, _rvCh;
     /* Pack descriptor or view swizzles in RGBA byte order, with zero for identity.
@@ -1278,6 +1280,91 @@ static PectinDisplay gSecondDisplay = {.index = 1};   /* only drawn to directly,
 /* A display shows HDR: WindowServer composites for it in BT.2020 half-float, with values above white */
 static inline bool rv_hdr_desktop(void) { return gDisplay.mode.white || gSecondDisplay.mode.white; }
 
+/* CoreMedia's color space for a BT.709 film is not the one that QuartzCore knows as BT.709, so
+ * without ICC support a display takes no film on a layer of its own. QuartzCore's own setting skips that check. */
+static void rv_films_on_their_own_layer(bool on) {
+    const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
+    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
+    const unsigned any = 115;
+    const char *name = option && setOption ? option(any) : NULL;
+    if (!name || strcmp(name, "CA_DETACH_ANY_PRIMARIES")) {
+        static int logged;
+        if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) pectin_public_log("QuartzCore has no setting for films on their own layer");
+        return;
+    }
+    setOption(any, on);
+    pectin_public_log(on ? "Films may have a layer of their own" : "Films stay on the GPU");
+}
+
+/* films.h. Only while rv_tint_main() hears of films that the display refuses. */
+static struct {
+    rv_sd_lock_t lock;
+    bool follows, on;
+    PectinFilms films;
+} gFilms;
+
+static bool rv_film_tag(void *surface, NSString *key, const char *a, const char *b, bool missing) {
+    id value = (id)IOSurfaceCopyValue(surface, (void *)key);
+    const char *name = value && [value isKindOfClass:[NSString class]] ? [(NSString *)value UTF8String] : NULL;
+    const bool ok = value ? name && (!strcmp(name, a) || (b && !strcmp(name, b))) : missing;
+    if (value) CFRelease((void *)value);
+    return ok;
+}
+/* `colors` as in the driver's film::Colors. */
+static PectinFilm rv_film(void *surface) {
+    const uint32_t code = IOSurfaceGetPixelFormat(surface);
+    if (!pectin_film_code(code)) return (PectinFilm){0};
+    return (PectinFilm){code, (uint32_t)IOSurfaceGetWidth(surface), (uint32_t)IOSurfaceGetHeight(surface),
+        rv_film_tag(surface, @"IOSurfaceYCbCrMatrix", "ITU_R_709_2", "ITU_R_601_4", true) &&
+        rv_film_tag(surface, @"IOSurfaceColorPrimaries", "ITU_R_709_2", NULL, true) &&
+        !rv_film_tag(surface, @"IOSurfaceTransferFunction", "SMPTE_ST_2084_PQ", "ITU_R_2100_HLG", false)};
+}
+typedef void *PectinDispatchQueue;
+extern PectinDispatchQueue dispatch_get_global_queue(long identifier, unsigned long flags);
+extern void dispatch_async_f(PectinDispatchQueue queue, void *context, void (*work)(void *));
+/* QuartzCore waits for WindowServer's lock when the setting changes, and WindowServer can hold it while it draws.
+ * So never from a thread that draws, nor with gFilms.lock, which such a thread takes. */
+static void rv_films_set(void *unused) {
+    (void)unused;
+    static rv_sd_lock_t one;
+    static bool set;
+    os_unfair_lock_lock(&one);
+    os_unfair_lock_lock(&gFilms.lock);
+    const bool on = gFilms.on;
+    os_unfair_lock_unlock(&gFilms.lock);
+    if (on != set) rv_films_on_their_own_layer(set = on);
+    os_unfair_lock_unlock(&one);
+}
+static void rv_films_apply_locked(void) {
+    const bool on = gFilms.follows && gFilms.films.on;
+    if (on == gFilms.on) return;
+    gFilms.on = on;
+    dispatch_async_f(dispatch_get_global_queue(0, 0), NULL, rv_films_set);
+}
+static void rv_films_follow(bool follows) {
+    os_unfair_lock_lock(&gFilms.lock);
+    gFilms.follows = follows;
+    rv_films_apply_locked();
+    os_unfair_lock_unlock(&gFilms.lock);
+}
+/* WindowServer binds a texture to draw with it. */
+static void rv_film_bound(id object) {
+    PectinV3DTexture *t = gIsWindowServer ? rv_tex_root(pectin_as_texture(object)) : nil;
+    if (!t || !t->_rvFilm.code) return;
+    os_unfair_lock_lock(&gFilms.lock);
+    (void)pectin_film_drawn(&gFilms.films, t->_rvFilm, rv_hdr_desktop(), rv_uptime_ns());
+    rv_films_apply_locked();
+    os_unfair_lock_unlock(&gFilms.lock);
+}
+static void rv_film_refused(uint32_t sid) {
+    void *surface = IOSurfaceLookup(sid);
+    const PectinFilm film = surface ? rv_film(surface) : (PectinFilm){0};
+    if (surface) CFRelease(surface);
+    os_unfair_lock_lock(&gFilms.lock);
+    pectin_film_refused(&gFilms.films, film, rv_uptime_ns());
+    rv_films_apply_locked();
+    os_unfair_lock_unlock(&gFilms.lock);
+}
 
 /* Present diagnostics -> /private/tmp/pectin_present.log (WindowServer only, capped). */
 static int gPresentLogFd = -1;
@@ -3873,9 +3960,6 @@ static void pectin_rv_log_pso(PectinV3DRenderPipelineState *pso) {
  * not be re-entered while it is encoding). Running the handler inline in the middle of
  * QuartzCore's draw setup corrupted its vertex-buffer state for the rest of the frame
  * (offline harness: MVP region overwritten, every later draw garbage). */
-typedef void *PectinDispatchQueue;
-extern PectinDispatchQueue dispatch_get_global_queue(long identifier, unsigned long flags);
-extern void dispatch_async_f(PectinDispatchQueue queue, void *context, void (*work)(void *));
 /* Freestanding equivalents of the SDK dispatch group and semaphore ABI. */
 extern void *dispatch_semaphore_create(intptr_t);
 extern long dispatch_semaphore_signal(void *);
@@ -6238,6 +6322,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
     }
 }
 - (void)setTexture:(PectinV3DTexture *)tex atIndex:(NSUInteger)idx {
+    rv_film_bound(tex);
     if (idx < 16) pectin_assign_retained((id *)&_boundTexs[idx], tex, "PectinV3DTexture");
 }
 - (void)setTextures:(const id *)t withRange:(NSRange)r {
@@ -8503,9 +8588,11 @@ RV_TILE_SETTERS
     }
 }
 - (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)slot {
+    rv_film_bound(texture);
     pectin_set_textures(&_textures, PECTIN_BIND_FRAGMENT, slot, 1, &texture);
 }
 - (void)setFragmentTextures:(const id *)textures withRange:(NSRange)range {
+    for (NSUInteger i = 0; textures && i < range.length; ++i) rv_film_bound(textures[i]);
     pectin_set_textures(&_textures, PECTIN_BIND_FRAGMENT, range.location, range.length, textures);
 }
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)slot {
@@ -11735,7 +11822,9 @@ static enum rv_again rv_tint_draw(void *device, unsigned which, uint32_t sid) {
     return result;
 }
 static void *rv_tint_main(void *device) {
-    const kern_return_t kr = pectin_follow_tints(gDev.waitConn, rv_tint_draw, device);
+    rv_films_follow(true);
+    const kern_return_t kr = pectin_follow_tints(gDev.waitConn, rv_tint_draw, device, rv_film_refused);
+    rv_films_follow(false);
     PECTIN_PRESENT_LOG("a still desktop keeps its colors from now on: 0x%x", (unsigned)kr);
     (void)kr;
     IOServiceClose(gDev.waitConn);
@@ -12778,23 +12867,6 @@ static void rv_hdr_videos_on_gpu(void) {
     setOption(forced, 1);
 }
 
-/* CoreMedia's color space for a BT.709 film is not the one that QuartzCore knows as BT.709, so
- * without ICC support a display takes no film on a layer of its own. QuartzCore's own setting skips that check. */
-static void rv_films_on_their_own_layer(void) {
-    static int done;
-    if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
-    const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
-    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
-    const unsigned any = 115;
-    const char *name = option && setOption ? option(any) : NULL;
-    if (!name || strcmp(name, "CA_DETACH_ANY_PRIMARIES")) {
-        pectin_public_log("QuartzCore has no setting for films on their own layer");
-        return;
-    }
-    setOption(any, 1);
-    pectin_public_log("Films may have a layer of their own");
-}
-
 @implementation PectinV3DDevice
 PECTIN_RESOLVE_FALLBACK
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port { return [self initWithAcceleratorPort:port options:0]; }
@@ -12808,7 +12880,6 @@ PECTIN_RESOLVE_FALLBACK
         if (addon) return addon;
         gDev.isWindowServer = 1;
         gIsWindowServer = 1;
-        rv_films_on_their_own_layer();
         /* One pipeline compile can use three cores. Leave time for WindowServer to render. */
         mfrp_set_compile_threads(1);
         /* These threads draw. They must not wait for the disk to keep a shader. */
@@ -13383,6 +13454,7 @@ static BOOL rv_x420_layout(uintptr_t root, uintptr_t base, size_t alloc, size_t 
     tex->_pixelFormat = desc ? [desc pixelFormat] : 80;
     NSUInteger bpp = pectin_bpp(tex->_pixelFormat);
     rv_ycc_describe(tex);
+    if (gIsWindowServer) tex->_rvFilm = rv_film(iosurface);
     tex->_width = sw; tex->_height = sh; tex->_pitch = sp ? sp : sw * bpp;
     tex->_bytesLen = (pCnt > 1) ? (tex->_pitch * sh) : (slen ? slen : tex->_pitch * sh);
     {

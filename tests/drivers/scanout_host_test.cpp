@@ -3,6 +3,7 @@
 #include "hvs_plane.hpp"
 #include "display_iommu.hpp"
 #include "film_layer.hpp"
+#include "../../graphics/metal/renderer/films.h"
 #include <cmath>
 #include <utility>
 #include "swap.hpp"
@@ -547,7 +548,9 @@ static void display_tints() {
         const auto clock = [&] { return now; };
         const auto owned = [&] { return owner; };
         const auto busy = [&](uint32_t) { return drawing; };
-        assert(wait(d, any, which, owned, on, busy, clock, [&](bool timer) {
+        bool film_refused = false;
+        const auto refused = [&] { return film_refused; };
+        assert(wait(d, any, which, owned, refused, on, busy, clock, [&](bool timer) {
             now += 4000;
             if (!sleeps++) { assert(!timer); d.set(0, shade(1), now); drawing = true; }
             else assert(timer);
@@ -555,9 +558,12 @@ static void display_tints() {
             return true;
         }) == Wait::found && which == 0 && sleeps == 6);
         d.show(0, 3, d.display[0].id, now);
-        assert(wait(d, any, which, owned, on, busy, clock, [&](bool timer) { assert(!timer); owner = false; return true; }) == Wait::closed);
+        assert(wait(d, any, which, owned, refused, on, busy, clock, [&](bool timer) { assert(!timer); owner = false; return true; }) == Wait::closed);
         owner = true;
-        assert(wait(d, any, which, owned, on, busy, clock, [](bool) { return false; }) == Wait::interrupted);
+        assert(wait(d, any, which, owned, refused, on, busy, clock, [](bool) { return false; }) == Wait::interrupted);
+        // A film that the display refused wakes it too, also without any new color.
+        assert(wait(d, any, which, owned, refused, on, busy, clock, [&](bool) { return film_refused = true; }) == Wait::found);
+        assert(which == pectin::display::tint::film);
     }
     // The back buffer is free only without a picture in it.
     assert(free(0, 0));
@@ -846,6 +852,111 @@ struct Lists {
     void flip() { if (layers.flipped()) end(); else commit(); } // the GPU has drawn the desktop
 };
 
+// macOS, PectinMetal and the driver together. macOS offers a picture to the display if the setting is on, else the GPU
+// draws it. PectinMetal hears of a refused picture two pictures later.
+struct Cinema {
+    struct Film { PectinFilm kind; bool scaled = false; };
+    enum Shown { gpu, display, stuck };
+    PectinFilms films{};
+    uint64_t now = 5000000000u;
+    unsigned late = 0;
+    PectinFilm told{};
+    bool hdr[2]{};              // the first display and the second
+
+    static bool shows(const Film &f) {
+        namespace film = pectin::display::film;
+        const int w = int(f.kind.width), h = int(f.kind.height), out_w = f.scaled ? w / 3 : 3840, out_h = f.scaled ? h / 3 : 2160;
+        const auto format = film::format(f.kind.code);
+        const film::Picture p{f.kind.width, f.kind.height, format.ten_bits, format.full_range, true, {0, 0, w, h}, {0, 0, out_w, out_h}, {}, {}};
+        return format.shown && f.kind.colors && p.fits(3840, 2160);
+    }
+    void time() {
+        now += 16666667;
+        if (late && !--late) pectin_film_refused(&films, told, now);
+    }
+    // One picture in full screen on the first display, or in a window.
+    Shown full(const Film &f) {
+        time();
+        if (!films.on) return pectin_film_drawn(&films, f.kind, hdr[0] || hdr[1], now), gpu;
+        if (shows(f) && !hdr[0]) return display;
+        if (!late) late = 2, told = f.kind;
+        return stuck;
+    }
+    void window(const Film &f) { pectin_film_drawn(&films, f.kind, hdr[0] || hdr[1], now); }
+    // Counts how each of `n` pictures is shown.
+    struct Count { unsigned way[3]; Shown last; };
+    Count play(const Film &f, unsigned n, const Film *beside = nullptr) {
+        Count c{};
+        for (unsigned i = 0; i < n; ++i) {
+            ++c.way[c.last = full(f)];
+            if (beside) window(*beside);
+        }
+        return c;
+    }
+};
+
+static void each_film() {
+    using C = Cinema;
+    const C::Film uhd{{0x78343230u, 3840, 2160, true}}, hd{{0x34323076u, 1920, 1080, true}};
+    const C::Film phone{{0x78343230u, 3840, 2160, false}}, studio{{0x78343232u, 1920, 1080, true}}, small{{0x34323076u, 1280, 720, true}, true};
+    // PectinMetal and the driver agree on every film, except where only the driver knows the size on the screen.
+    for (uint32_t code : {0x78343230u, 0x34323076u, 0x34323066u, 0x78343232u, 0x32767579u, 0x34343466u})
+        for (auto [w, h] : {std::pair{3840u, 2160u}, {3840u, 2176u}, {3840u, 2178u}, {4096u, 2160u}, {1921u, 1080u}, {1920u, 1080u}, {720u, 576u}})
+            for (bool colors : {false, true}) {
+                const PectinFilm f{code, w, h, colors};
+                namespace film = pectin::display::film;
+                const film::Picture p{w, h, false, false, true, {0, 0, int(w), int(h)}, {0, 0, int(w), int(h)}, {}, {}};
+                assert(pectin_film_fits(f) == (film::format(code).shown && colors && p.fits(4096, 2304)));
+            }
+    for (const char *name : {"x420", "420v", "420f", "x422", "422v", "444f", "2vuy", "2VUY", "yuvs", "YUVF", "v210", "v216", "BGRA", "RGhA", "w30r", "w40a", "l10r", "L008"}) {
+        const uint32_t code = uint32_t(name[0]) << 24 | uint32_t(name[1]) << 16 | uint32_t(name[2]) << 8 | uint32_t(name[3]);
+        assert(pectin_film_code(code) == pectin::display::film::format(code).film);
+    }
+    { C c; auto n = c.play(uhd, 600); assert(n.way[C::gpu] == 1 && n.way[C::display] == 599); }     // one picture later
+    for (const auto &bad : {phone, studio}) { C c; assert(c.play(bad, 600).way[C::gpu] == 600); }     // never offered
+    // A change in full screen: the display refuses, and the GPU goes on. Back again a second later.
+    for (const auto &bad : {phone, studio, small}) {
+        C c;
+        c.play(uhd, 60);
+        auto n = c.play(bad, 600);
+        assert(n.way[C::stuck] == 2 && n.way[C::gpu] == 598);
+        n = c.play(uhd, 600);
+        assert(!n.way[C::stuck] && n.way[C::gpu] == 60 && n.last == C::display);
+    }
+    {   // A film that only the driver refuses is not offered again, also not after a break or another one beside it.
+        C c;
+        assert(c.play(small, 600).way[C::stuck] == 2);
+        c.now += 60000000000u;
+        assert(!c.play(small, 600).way[C::stuck] && !c.play(small, 600, &hd).way[C::stuck]);
+    }
+    {   // Two films at once: the one beside it needs the GPU, or not.
+        C c;
+        c.play(uhd, 60);
+        auto n = c.play(uhd, 600, &phone);
+        assert(n.way[C::display] == 1 && n.way[C::gpu] == 599 && c.play(uhd, 120).last == C::display);
+        assert(c.play(uhd, 600, &hd).way[C::display] == 600);
+    }
+    for (bool second : {false, true}) {     // HDR on either of two displays, switched on while the film plays or before
+        C c;
+        c.hdr[second] = true;
+        assert(c.play(uhd, 600).way[C::gpu] == 600);
+        c.hdr[second] = false;
+        assert(c.play(uhd, 600).last == C::display);
+        c.hdr[second] = true;
+        const auto n = c.play(uhd, 600);
+        assert(second ? n.way[C::display] == 600 : n.way[C::stuck] == 2 && n.last == C::gpu);
+        c.hdr[second] = false;
+        assert(c.play(uhd, 600).last == C::display);
+    }
+    {   // The film ends. The next one needs no picture from the GPU, however long that takes.
+        C c;
+        c.play(uhd, 60);
+        c.now += 600000000000u;
+        assert(c.play(hd, 600).way[C::display] == 600);
+    }
+    puts("PASS only films that the display can show leave the GPU, with other films, displays and HDR beside them");
+}
+
 static void film_layer() {
     using namespace pectin::display;
     using L = film::Layers;
@@ -1047,6 +1158,7 @@ static void film_layer() {
 
 int main() {
     film_layer();
+    each_film();
     text_console();
     display_scaling();
     underscan();

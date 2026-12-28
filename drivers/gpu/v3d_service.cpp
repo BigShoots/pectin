@@ -448,7 +448,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                      *                 (7, surface, 0) -> the display that its next picture can be drawn to, 2: none.
                      *                 (8, 0, change, change) -> display, surface, change: sleeps until the picture on a
                      *                 display has another tint than macOS wants. The inputs are changes given up for
-                     *                 each display. Needs a connection of its own: display::tint_wait().
+                     *                 each display. Display 2: a film with that surface could not be shown.
+                     *                 Needs a connection of its own: display::tint_wait().
                      *                 (9, ...): like 0, for that picture. Shown without a swap.
                      *                 (10, 0, 0, 0, display) -> tint, nits of white, matrix, tone.
                      *                 (11, surface, conversion, pitch, tint, display): shows that picture again from its new
