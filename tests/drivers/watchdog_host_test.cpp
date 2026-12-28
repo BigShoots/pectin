@@ -91,6 +91,21 @@ void test_stop_is_bounded() {
     dog.tick(true);
 }
 
+void test_panic() {
+    Dog dog;
+    dog.arm();
+    const auto &writes = dog.power().writes;
+    dog.last_refill();
+    assert(writes.size() == 3 && writes[2].offset == kCountdown && writes[2].value == 0x5a0f0000u);
+    dog.last_refill();                  // a second panic during the first
+    dog.tick(true);
+    assert(writes.size() == 3);
+
+    Dog off;
+    off.last_refill();
+    assert(off.power().writes.empty());
+}
+
 constexpr uint64_t kSecond = 1000000;
 
 void test_already_running() {
@@ -179,6 +194,7 @@ int main() {
     test_countdown();
     test_stop_is_final();
     test_stop_is_bounded();
+    test_panic();
     test_already_running();
     test_open_timeout();
     test_no_limit_before_the_first_check_in();

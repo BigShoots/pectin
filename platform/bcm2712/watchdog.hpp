@@ -75,6 +75,12 @@ public:
         const uint32_t begin = timer_.rd32(kCounter);
         while (__atomic_load_n(&writers_, __ATOMIC_SEQ_CST) && timer_.rd32(kCounter) - begin < 1000u) {}
     }
+
+    /* A panic begins: it gets the full 15 seconds to write its log, but only once. */
+    void last_refill() noexcept {
+        if (armed()) refill(false);
+        stop();
+    }
 };
 
 /* Refills a countdown that the firmware has started because of config.txt. Unless open_timeout is 0,

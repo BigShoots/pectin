@@ -14,7 +14,9 @@ void interrupt(OSObject *, void *, IOService *, int) noexcept {
 }
 
 int halt(unsigned type) noexcept {
-    dog.stop();
+    constexpr unsigned kPanicBegin = 7;
+    if (type == kPanicBegin) dog.last_refill();
+    else dog.stop();
     return next_halt(type);
 }
 
