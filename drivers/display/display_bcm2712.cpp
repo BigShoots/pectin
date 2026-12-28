@@ -1641,10 +1641,11 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
     /* 3. IOMFBMaxSrcPixels & IOMFBScalingLimits
      * Match real Apple Silicon IOMobileFramebufferShim units: MinScaleFraction=2 (0.5x downscale,
      * unlocking 2x Retina HiDPI scaled modes) and MaxScale=4 (4x upscale), capped at V3D 7.1.7's
-     * 4096px max 2D texture width so every HiDPI canvas stays GPU-accelerated. */
+     * 4096px max 2D texture width so every HiDPI canvas stays GPU-accelerated.
+     * macOS keeps a layer on the GPU if either side is longer than the smaller of the two buffer sizes. */
     if (OSDictionary *max_src = kpi_OSDictionary_withCapacity(6u)) {
         dict_set_u32(max_src, "MaxSrcBufferWidth", 4096u);
-        dict_set_u32(max_src, "MaxSrcBufferHeight", 2560u);
+        dict_set_u32(max_src, "MaxSrcBufferHeight", film::max_width);
         dict_set_u32(max_src, "MaxSrcRectWidth", 4096u);
         dict_set_u32(max_src, "MaxSrcRectTotal", 4096u * 2560u);
         dict_set_u32(max_src, "IOMFBMaxCompressedSizeInBytes", 0u);
