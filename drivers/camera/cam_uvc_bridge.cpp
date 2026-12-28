@@ -415,8 +415,8 @@ void produce_next_yuy2_frame(UvcCamSlot &slot) noexcept {
             ok_debayer = debayer_rggb10_packed_to_yuy2_isp(
                 raw_va, raw_stride, w, h, yuy2, w * 2u, r_gain, b_gain, brightness, stats);
         } else if (half_res && (raw_w >> 1) == w && (raw_h >> 1) == h) {
-            ok_debayer = debayer_rggb10_packed_half_to_yuy2(
-                raw_va, raw_stride, raw_w, raw_h, yuy2, w * 2u);
+            ok_debayer = debayer_rggb10_packed_half_to_yuy2_isp(
+                raw_va, raw_stride, raw_w, raw_h, yuy2, w * 2u, r_gain, b_gain, brightness, stats);
         }
     }
 
