@@ -1056,7 +1056,8 @@ msg_trng_ok: .ascii "[pectin:boot] iproc-rng200 seeded /chosen/random-seed (256B
     # Preserve the 26B131 kernel profile. The firmware's separate -v token
     # selects boot_args.Video.v_display, not another XNU command-line flag.
     # hw.engineering_sample reads 0 with this stock XNU flag; Geekbench Browser drops results otherwise.
-    parts = ["debug=0x14e", "-v", "-noprogressonce", "keepsyms=1", "-vm_compressor_wk_sw",
+    # debug leaves out DB_NMI (0x4): with it, XNU waits for a debugger after a panic instead of restarting.
+    parts = ["debug=0x14a", "-v", "-noprogressonce", "keepsyms=1", "-vm_compressor_wk_sw",
              "-engineering_sample_hide_status"]
     if args.cpus != 4:
         parts.append(f"cpus={args.cpus}")

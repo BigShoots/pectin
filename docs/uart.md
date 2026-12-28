@@ -22,6 +22,10 @@ For [boot messages on HDMI](runtime.md#verbose-startup-on-hdmi), keep `quiet` an
 
 Verbose logging can slow startup. After debugging, add `quiet` back and set `uart_2ndstage=0` in `config.txt`. Unmount BOOT before restarting.
 
+## Read a kernel panic
+
+After a kernel panic, the Pi restarts on its own, as a Mac does. **Record the serial port to keep the panic report.** It is printed before the restart, even with `quiet`, and isn’t saved to disk.
+
 ## Use the 40-pin header
 
 In your board’s section of `config.txt`, uncomment both lines below. On the standard Pi 5, also comment out `dtparam=uart0=on`.

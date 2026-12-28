@@ -52,7 +52,7 @@ for node, keys in (
             raise SystemExit(f"Changed Apple platform identity at {node}/{key}")
 
 # Also reject stale images produced before the packaging check was added.
-prefix = b"debug=0x14e "
+prefix = b"debug=0x14a "
 if image.count(prefix) != 1:
     raise SystemExit("Cannot identify the assembled kernel command line")
 start = image.index(prefix)
