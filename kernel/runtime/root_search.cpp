@@ -143,6 +143,7 @@ void report_media(const char *name, bool selected) {
 
 void finish_search(bool selected) {
     if (selected) {
+        rtc::resume_start();
         pwrbtn::start();
         smc::start();
     }

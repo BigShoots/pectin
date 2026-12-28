@@ -100,6 +100,7 @@ void sysinfo::publish() noexcept { record("board"); }
 void nvstore::init() noexcept { record("store"); }
 bool led::start() noexcept { return record("led"); }
 bool rtc::register_rtc() noexcept { return record("rtc"); }
+void rtc::resume_start() noexcept { record("clock"); }
 bool nvram::register_controller() noexcept { return record("nvram"); }
 bool sdhci::register_service() noexcept { return record("sd"); }
 bool nvme::register_nvme() noexcept { return record("nvme"); }
@@ -171,9 +172,9 @@ int main(int argc, char **argv) {
     expect({"lookup", "media", "verify", "release sd"});
     result = 0;
     assert(!pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags));
-    expect({"lookup", "media", "verify", "uuid", "button", "smc", "release sd", "audio", "camera", "usb-c", "supply"});
+    expect({"lookup", "media", "verify", "uuid", "clock", "button", "smc", "release sd", "audio", "camera", "usb-c", "supply"});
     assert(!pectin::pectin_find_bsd_root(nullptr, sizeof(name), &dev, &flags));
-    expect({"lookup", "button", "smc", "release sd", "audio", "camera", "usb-c", "supply"});
+    expect({"lookup", "clock", "button", "smc", "release sd", "audio", "camera", "usb-c", "supply"});
     result = -1;
     assert(pectin::pectin_find_bsd_root(name, 0, &dev, &flags) == -1);
     expect({"lookup", "release sd"});
