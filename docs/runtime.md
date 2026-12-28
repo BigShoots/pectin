@@ -53,6 +53,20 @@ Raspberry Pi OS uses the same register to turn the board on at a set time, for e
 
 The green ACT LED follows `dtparam=act_led_trigger=` as on Raspberry Pi OS: `mmc0` (the default) lights it while the microSD card is in use, and `heartbeat`, `timer`, `default-on` and `none` work too. `dtparam=act_led_activelow=` is honoured. For any other trigger the LED stays in its `default-state`.
 
+### microSD command queueing
+
+Some A2 microSD cards can work on up to 31 reads and one write at once. `dtparam=sd_cqe` in `config.txt` chooses the cards, with the same values as on Raspberry Pi OS:
+
+| Line in `config.txt` | Cards that queue |
+| --- | --- |
+| `dtparam=sd_cqe=0` | None |
+| `dtparam=sd_cqe=1` (default) | Raspberry Pi’s own A2 cards, made by Longsys from revision 1.0 or by Transcend from revision 2.0 (April 2026). Older ones made by Transcend need `2`. |
+| `dtparam=sd_cqe=2` | All A2 cards that aren’t known to be faulty |
+
+To speed up microSD cards marked “A2” from any maker, uncomment `dtparam=sd_cqe=2` in `config.txt`. This may be unstable with some cards.
+
+After a queue error, Pectin repeats the unfinished requests one by one and doesn’t queue again until the next restart, so that a failing card stays usable. Raspberry Pi OS turns queueing back on.
+
 ### Settings in the startup EEPROM
 
 macOS shows the version of the Raspberry Pi bootloader in System Information. Its current settings are in the `bootloader-config` property of `IODeviceTree:/chosen`, where anyone can read them. Raspberry Pi OS exposes them through its device tree too. Pectin asks the firmware once during startup, because the settings only change with a restart. A program doesn’t get access to the firmware this way. The firmware’s answer ends after 1,023 characters, so don’t use one of 1,000 or more to write settings back.
