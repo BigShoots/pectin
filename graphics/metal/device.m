@@ -443,6 +443,7 @@ static int rv_app_unsupported_msg(id inv, const char *kind, char *m, size_t mlen
 - (BOOL)normalizedCoordinates;
 - (NSUInteger)minFilter;
 - (NSUInteger)magFilter;
+- (BOOL)isDrawable;
 @end
 /* compute pipelines from AIR: Apple's MTLFunction / NSData / NSError / sampler descriptor */
 @interface NSObject (PectinMTLComputeHints)
@@ -584,6 +585,7 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
     /* Pack descriptor or view swizzles in RGBA byte order, with zero for identity.
      * Only shader reads and samples use the swizzle. */
     uint32_t _rvSwizzle;
+    BOOL _rvDrawable;   /* on the root: made for a CAMetalLayer */
     /* Mip levels store array slices consecutively. Cube textures use six slices per cube.
      * 3D depth halves at each level. Four-sample textures store each pixel as a 2×2 block
      * with sample offset (s & 1, s >> 1). */
@@ -657,11 +659,12 @@ static uint32_t rv_desc_swizzle(id desc) {
     const RvSwizzleChannels c = ((RvSwizzleChannels (*)(id, SEL))objc_msgSend)(desc, @selector(swizzle));
     return (uint32_t)c.red | (uint32_t)c.green << 8 | (uint32_t)c.blue << 16 | (uint32_t)c.alpha << 24;
 }
-/* Apply the validated descriptor swizzle. */
+/* Apply the validated descriptor swizzle and keep QuartzCore's mark for textures of a CAMetalLayer. */
 static id rv_tex_swizzled(id tex, id desc) {
     if (!tex) return tex;
     const uint32_t sw = rv_swz_norm(rv_desc_swizzle(desc));
     ((PectinV3DTexture *)tex)->_rvSwizzle = sw == 0xffffffffu ? 0 : sw;
+    ((PectinV3DTexture *)tex)->_rvDrawable = [desc respondsToSelector:@selector(isDrawable)] && [desc isDrawable];
     return tex;
 }
 
@@ -4559,6 +4562,8 @@ PECTIN_RESOLVE_FALLBACK
 - (NSUInteger)cpuCacheMode { return 0; }
 - (NSUInteger)usage { return 0x1F; }
 - (BOOL)isFramebufferOnly { return NO; }
+/* Core Image asks this and draws upside down into a CAMetalLayer that says no, as in Photo Booth. */
+- (BOOL)isDrawable { return rv_tex_root(self)->_rvDrawable; }
 - (BOOL)isAliasable { return NO; }
 - (void)makeAliasable { }
 - (BOOL)isShareable { return _iosurface != NULL; }
