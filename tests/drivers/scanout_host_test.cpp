@@ -900,7 +900,7 @@ static void film_layer() {
 
     film::Picture hd{1920, 1080, true, false, {0, 0, 1920, 1080}, {0, 0, 1920, 1080}, {0x2340000200ull, 0x23403f4a00ull}, {3840, 3840}};
     assert(hd.fits(1920, 1080) && !hd.fits(1280, 720));
-    for (auto [w, h] : {std::pair{3840u, 2160u}, {1920u, 1090u}, {1919u, 1080u}, {0u, 0u}}) {
+    for (auto [w, h] : {std::pair{4096u, 2160u}, {3840u, 2178u}, {1919u, 1080u}, {0u, 0u}}) {
         auto other = hd; other.width = w; other.height = h; other.source = {0, 0, int(w), int(h)};
         assert(!other.fits(1920, 1080));
     }
@@ -995,6 +995,16 @@ static void film_layer() {
         d.stopped = true; d.give_back(); assert(d.reads(d.armed) == d.windows.current && !d.windows.empty());
         d.swap(1, 0, 8, 0, 0, "d  "); d.give_back(); assert(d.windows.empty());
         d.stopped = false; d.vblank(); assert(d.screen() == 1);
+    }
+    // A film in 4K: pixel by pixel, and on smaller outputs down to one half.
+    for (bool later : {false, true}) for (auto [w, h] : {std::pair{3840, 2160}, {2560, 1440}, {1920, 1080}}) {
+        film::Picture uhd{3840, 2160, true, false, {0, 0, 3840, 2160}, {0, 0, w, h}, {iommu::address(2) + 512, iommu::address(2) + 16589312}, {7680, 7680}};
+        assert(uhd.fits(uint32_t(w), uint32_t(h)));
+        const film::Plane p(Lists{}.base, uhd, later, 1, 0x6c0);
+        const bool whole = w == 3840;
+        const unsigned at = whole ? 5 : 6;
+        assert(bool(p.words[0] & hvs::unity) == whole && p.words[at - 2] == (2159u << 16 | 3839) && p.size < film::Plane::limit);
+        assert((p.words[at] & 255) == 0xa && p.words[at + 1] == 0x04000200 && p.words[at + 4] == 0x04fd2200 && p.words[at + 2] == 7680);
     }
     // One that cannot be shown right away: only the background, and nothing is held.
     {

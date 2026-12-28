@@ -223,6 +223,8 @@ static_assert(scanout_image::fits(list_base(false)) && scanout_image::fits(list_
 static_assert(sizeof(scanout_image::Image::words) <= kListWords * sizeof(uint32_t));
 static_assert(2 * hvs::Plane::limit + 1 <= kListWords);
 static_assert(film::Plane::limit - 1 + hvs::Plane::limit + 1 <= kListWords);
+// The largest film with 10 bits, and room for the offset of its first plane.
+static_assert(uint64_t(film::max_width) * film::max_height * 3 + 65536 <= iommu::window_bytes - kHostPageSize);
 static_assert(filter_address(false) + hvs::filter_words <= list_base(true));
 static_assert(filter_address(true) + hvs::filter_words <= 4096);
 

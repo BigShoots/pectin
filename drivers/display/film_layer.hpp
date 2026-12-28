@@ -10,7 +10,7 @@
 // draws nothing and nobody copies anything.
 namespace pectin::display::film {
 
-constexpr uint32_t max_width = 1920, max_height = 1088;
+constexpr uint32_t max_width = 3840, max_height = 2176;
 
 constexpr uint32_t fourcc(const char (&s)[5]) noexcept {
     return uint32_t(uint8_t(s[0])) << 24 | uint32_t(uint8_t(s[1])) << 16 | uint32_t(uint8_t(s[2])) << 8 | uint8_t(s[3]);
