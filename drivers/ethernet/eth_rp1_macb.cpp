@@ -3,7 +3,7 @@
  *
  * Architecture:
  *   - Direct RP1 Cadence GEM (rev 0x00070109 @ 0x1f00100000) 64-bit Scatter-Gather DMA
- *   - 512-slot RX ring with 2 KiB XNU mbuf clusters and 512 TX descriptors
+ *   - 512-slot RX ring with 2 KiB XNU mbuf clusters and 512 TX descriptors, jumbo frames over several slots
  *   - True zero-copy RX & scatter-gather TX directly via mbuf_data_to_physical()
  *   - Hardware IPv4/TCP/UDP/IPv6 TX & RX checksum offload (TXCOEN + RXCOEN + RBOF=2)
  *   - Line-rate RP1 AXI pipelining (GEM_AMP = 0x00010808: ar2r=8, aw2w=8, aw2b_fill=1)
@@ -58,6 +58,7 @@ inline constexpr uint32_t kIsrRovr       = 1u << 10;
 inline constexpr uint32_t kRxIrqs        = kIsrRcomp | kIsrRxubr | kIsrRovr;
 inline constexpr uint32_t kTxIrqs        = kIsrTcomp | kIsrTxubr;
 
+inline constexpr uint32_t kRegJml        = 0x0048u; /* Jumbo Max Length */
 inline constexpr uint32_t kRegAmp        = 0x0054u; /* AXI Max Pipeline */
 inline constexpr uint32_t kRegHrb        = 0x0080u; /* Multicast Hash Bottom */
 inline constexpr uint32_t kRegHrt        = 0x0084u; /* Multicast Hash Top */
@@ -178,6 +179,7 @@ inline constexpr uint16_t kIffRunning        = 0x0040u;
 inline constexpr uint16_t kIffSimplex        = 0x0800u;
 inline constexpr uint16_t kIffMulticast      = 0x8000u;
 inline constexpr uint32_t kMbufDontWait      = 1u;
+inline constexpr uint32_t kMbufPkthdr        = 2u;
 inline constexpr uint32_t kIfnetCsumIp       = 0x00000001u;
 inline constexpr uint32_t kIfnetCsumTcp      = 0x00000002u;
 inline constexpr uint32_t kIfnetCsumUdp      = 0x00000004u;
@@ -321,7 +323,8 @@ void write_mac_hw(const uint8_t mac[6]) noexcept {
 }
 
 void apply_mac_link_config(uint32_t speed_mbps, bool fdx, bool promisc) noexcept {
-    g_drv->mmio.wr32(kRegNcfgr, gem::configuration({speed_mbps, fdx, g_drv->flow}, promisc));
+    g_drv->mmio.wr32(kRegNcfgr, gem::configuration({speed_mbps, fdx, g_drv->flow}, promisc,
+                                                    g_drv->mtu > 1500u));
 }
 
 /* An MDIO read with nobody driving MDIO (PHY absent / held in reset) returns 0xFFFF. */
@@ -691,6 +694,8 @@ void rearm_rx(uint32_t slot) noexcept {
 bool init_rings() noexcept {
     static_assert(kRxRingSize * sizeof(gem::Descriptor) <= kHostPageSize);
     static_assert(kTxRingSize * sizeof(gem::Descriptor) <= kHostPageSize);
+    static_assert(gem::max_frame <= kHostPageSize);   // the linear copy
+    static_assert((gem::jumbo_length + kRxBufOffset + kRxBufSize - 1) / kRxBufSize == gem::max_buffers);
     RingMemory memory;
     void *mapped[gem::page_count]{};
     if (!gem::allocate_pages(memory, g_drv->owners, mapped, g_drv->physical)) return false;
@@ -758,32 +763,56 @@ struct InputBatch {
 
     void acquire() const { platform::dsb_ld(); }
 
-    void recycle(unsigned slot, bool complete) {
+    void recycle(unsigned slot, unsigned count, bool complete) {
         if (complete) {
             ++driver.rx_drops;
             ++stats.dropped;
         } else {
             ++stats.errors_in;
         }
-        rearm_rx(slot);
+        for (; count; --count, slot = (slot + 1) & RxRing::mask) rearm_rx(slot);
     }
 
-    bool deliver(unsigned slot, unsigned length, gem::Checksum checked) {
-        uint64_t address = 0;
-        mbuf_t replacement = alloc_rx_mbuf(&address);
-        if (!replacement) return false;
-        mbuf_t packet = driver.rx_mbufs[slot];
+    // Put a new buffer in the slot and return the filled one.
+    mbuf_t take(unsigned slot, mbuf_t replacement, uint64_t address) {
+        mbuf_t filled = driver.rx_mbufs[slot];
         driver.rx_mbufs[slot] = replacement;
         arm_rx_desc(slot, address);
+        return filled;
+    }
+
+    bool deliver(unsigned slot, unsigned count, unsigned length, gem::Checksum checked) {
+        mbuf_t replacements[gem::max_buffers];
+        uint64_t addresses[gem::max_buffers];
+        for (unsigned i = 0; i < count; ++i) {
+            replacements[i] = alloc_rx_mbuf(&addresses[i]);
+            if (replacements[i]) continue;
+            while (i--) kpi_mbuf_freem(replacements[i]);
+            return false;
+        }
+        mbuf_t packet = take(slot, replacements[0], addresses[0]);
 
         auto *base = static_cast<uint8_t *>(kpi_mbuf_data(packet));
-        cpu_cache_clean_inv(base, length + kRxBufOffset);
+        const unsigned held = count == 1 ? length : kRxBufSize - kRxBufOffset;
+        cpu_cache_clean_inv(base, held + kRxBufOffset);
         auto *header = base + kRxBufOffset;
         const unsigned payload = length - gem::header_bytes;
         if (driver.rx_frame_logs < kFrameLogMax)
             log_frame("RX", ++driver.rx_frame_logs, header, length, length);
         kpi_mbuf_pkthdr_setheader(packet, header);
-        kpi_mbuf_setdata(packet, header + gem::header_bytes, payload);
+        kpi_mbuf_setdata(packet, header + gem::header_bytes, held - gem::header_bytes);
+        mbuf_t end = packet;
+        for (unsigned i = 1, left = length - held; i < count; ++i) {
+            mbuf_t part = take((slot + i) & RxRing::mask, replacements[i], addresses[i]);
+            const unsigned bytes = left < kRxBufSize ? left : kRxBufSize;
+            void *data = kpi_mbuf_data(part);
+            cpu_cache_clean_inv(data, bytes);
+            kpi_mbuf_setdata(part, data, bytes);
+            kpi_mbuf_setflags_mask(part, 0u, kMbufPkthdr);   // only the first one is a packet
+            kpi_mbuf_setnext(end, part);
+            end = part;
+            left -= bytes;
+        }
         kpi_mbuf_pkthdr_setlen(packet, payload);
         kpi_mbuf_pkthdr_setrcvif(packet, driver.ifp);
         kpi_mbuf_setnextpkt(packet, nullptr);
@@ -819,7 +848,7 @@ uint32_t poll_rx_batch() noexcept {
     if (g_drv->rx_polled) return 0;
     InputBatch batch{*g_drv};
     auto count = gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, kRxBatchMax,
-                                         kRxBufSize - kRxBufOffset, batch);
+                                         kRxBufSize, kRxBufOffset, batch);
     batch.submit();
     return count;
 }
@@ -830,7 +859,8 @@ void macb_input_poll(ifnet_t, uint32_t, uint32_t max_count, mbuf_t *first, mbuf_
     InputBatch batch{*g_drv};
     if (g_drv->running && max_count) {
         platform::ScopedIoLock guard(g_drv->rx_lock);
-        gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, max_count, kRxBufSize - kRxBufOffset, batch);
+        gem::drain<kRxRingSize>(g_drv->rx_ring, g_drv->rx_tail, max_count, kRxBufSize, kRxBufOffset,
+                                batch);
         batch.check_status();
     }
     if (first) *first = batch.first;
@@ -1014,6 +1044,10 @@ errno_t macb_ioctl(ifnet_t interface, unsigned long command, void *payload) noex
             wake_worker(d);
             break;
         }
+        case iface::Operation::Limits:
+            if (!payload) return 22;
+            iface::limits(payload, d.mtu);
+            break;
         case iface::Operation::Flags:
             configure_interface(d, interface);
             break;
@@ -1026,6 +1060,8 @@ errno_t macb_ioctl(ifnet_t interface, unsigned long command, void *payload) noex
         case iface::Operation::Mtu:
             if (const unsigned size = iface::mtu(payload)) {
                 d.mtu = size;
+                apply_mac_link_config(d.speed_mbps, d.full_duplex, d.promisc);
+                update_timesync_mtu(size);
                 kpi_ifnet_set_mtu(interface, size);
             } else return 22;
             break;
@@ -1090,7 +1126,7 @@ void wake_worker(DriverState &d) noexcept {
 bool rings_have_work(const DriverState &d) noexcept {
     platform::dsb_ld();
     const bool rx = !__atomic_load_n(&d.rx_polled, __ATOMIC_ACQUIRE);
-    return (rx && (d.rx_ring[d.rx_tail].low & gem::rx_owned)) ||
+    return (rx && gem::ready<kRxRingSize>(d.rx_ring, d.rx_tail, platform::dsb_ld).slots) ||
            (d.tx_tail != d.tx_head && (d.tx_ring[d.tx_tail].status & gem::tx_owned));
 }
 
@@ -1371,6 +1407,7 @@ bool register_ethernet() noexcept {
     write_mac_hw(g_drv->mac);
     g_drv->mmio.wr32(kRegHrb, 0xFFFFFFFFu);
     g_drv->mmio.wr32(kRegHrt, 0xFFFFFFFFu);
+    g_drv->mmio.wr32(kRegJml, gem::jumbo_length);
 
     /* Configure GEM_NCFGR for 1000FD until the PHY reports the real result. Autoneg was just
      * restarted in phy_configure(), so the link is normally still down here; the worker

@@ -591,6 +591,8 @@ void kpi_mbuf_setlen(pectin::mbuf_t mbuf, size_t len);
 pectin::errno_t kpi_mbuf_setdata(pectin::mbuf_t mbuf, void *data, size_t len);
 pectin::addr64_t kpi_mbuf_data_to_physical(void *ptr);
 pectin::mbuf_t kpi_mbuf_next(const pectin::mbuf_t mbuf);
+pectin::errno_t kpi_mbuf_setnext(pectin::mbuf_t mbuf, pectin::mbuf_t next);
+pectin::errno_t kpi_mbuf_setflags_mask(pectin::mbuf_t mbuf, uint32_t flags, uint32_t mask);
 pectin::errno_t kpi_mbuf_setnextpkt(pectin::mbuf_t mbuf, pectin::mbuf_t next);
 size_t kpi_mbuf_pkthdr_len(const pectin::mbuf_t mbuf);
 void kpi_mbuf_pkthdr_setlen(pectin::mbuf_t mbuf, size_t len);

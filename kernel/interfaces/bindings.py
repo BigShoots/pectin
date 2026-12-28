@@ -221,6 +221,8 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_mbuf_setdata", "_mbuf_setdata"),
     ("kpi_mbuf_data_to_physical", "_mbuf_data_to_physical"),
     ("kpi_mbuf_next", "_mbuf_next"),
+    ("kpi_mbuf_setnext", "_mbuf_setnext"),
+    ("kpi_mbuf_setflags_mask", "_mbuf_setflags_mask"),
     ("kpi_mbuf_setnextpkt", "_mbuf_setnextpkt"),
     ("kpi_mbuf_pkthdr_len", "_mbuf_pkthdr_len"),
     ("kpi_mbuf_pkthdr_setlen", "_mbuf_pkthdr_setlen"),
