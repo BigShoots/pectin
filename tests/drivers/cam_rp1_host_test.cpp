@@ -858,6 +858,34 @@ void test_uvc_isp_debayer_and_ae_awb() {
            ctrl.r_gain_x256, ctrl.b_gain_x256);
 }
 
+void test_uvc_next_picture() {
+    const uint32_t w = 64u, h = 32u;
+    const uint32_t stride = compute_csi_packed_stride(w, 10u);
+    std::vector<uint8_t> raw;
+    fill_rggb10_packed_patch(raw, stride, w, h, 60u, 100u, 80u);
+    const RawFrame live{raw.data(), stride, w, h}, missing{nullptr, 0u, 0u, 0u};
+    IspStats stats{};
+    for (const uint32_t scale : {1u, 2u}) {
+        const PictureFormat format{w / scale, h / scale, scale == 2u, 427u, 320u, 0};
+        std::vector<uint8_t> picture(format.width * format.height * 2u, 0u), bars(picture.size());
+        uint32_t shown = 0u;
+
+        /* Color bars until the first sensor frame */
+        assert(!next_picture(missing, format, picture.data(), false, shown, stats));
+        fill_yuy2_colorbars(bars.data(), format.width, format.height, 1u);
+        assert(shown == 1u && picture == bars);
+
+        /* A later gap, or a frame of another size, repeats the last picture */
+        assert(next_picture(live, format, picture.data(), false, shown, stats) && stats.samples > 0u);
+        assert(picture != bars);
+        const auto last = picture;
+        assert(!next_picture(missing, format, picture.data(), true, shown, stats));
+        assert(!next_picture({raw.data(), stride, w / 4u, h}, format, picture.data(), true, shown, stats));
+        assert(shown == 1u && picture == last);
+    }
+    printf("[PASS] test_uvc_next_picture\n");
+}
+
 }  // namespace
 
 int main() {
@@ -869,6 +897,7 @@ int main() {
     test_uvc_ep0_state_machine();
     test_uvc_payload_framer();
     test_uvc_isp_debayer_and_ae_awb();
-    printf("[ALL PASS] RP1 CSI-2 + Option B Virtual UVC host unit tests (8/8) succeeded!\n");
+    test_uvc_next_picture();
+    printf("[ALL PASS] RP1 CSI-2 + Option B Virtual UVC host unit tests (9/9) succeeded!\n");
     return 0;
 }

@@ -982,4 +982,31 @@ inline void fill_yuy2_colorbars(uint8_t *dst_yuy2, uint32_t w, uint32_t h, uint3
     }
 }
 
+/* A raw sensor frame, or null if none arrived in time. */
+struct RawFrame {
+    const uint8_t *bytes;
+    uint32_t stride, width, height;
+};
+
+struct PictureFormat {
+    uint32_t width, height;
+    bool half_res;
+    uint32_t r_gain_x256, b_gain_x256;
+    int32_t brightness;
+};
+
+/* Write the next picture to yuy2, which still holds the previous one. A missing sensor frame
+ * repeats that picture. The color bars only show until the sensor delivers its first frame. */
+inline bool next_picture(const RawFrame &raw, const PictureFormat &f, uint8_t *yuy2, bool had_live,
+                         uint32_t &bars_num, IspStats &stats) noexcept {
+    const uint32_t scale = f.half_res ? 2u : 1u;
+    if (raw.bytes && raw.width == f.width * scale && raw.height == f.height * scale) {
+        const auto convert = f.half_res ? debayer_rggb10_packed_half_to_yuy2_isp : debayer_rggb10_packed_to_yuy2_isp;
+        if (convert(raw.bytes, raw.stride, raw.width, raw.height, yuy2, f.width * 2u,
+                    f.r_gain_x256, f.b_gain_x256, f.brightness, stats)) return true;
+    }
+    if (!had_live) fill_yuy2_colorbars(yuy2, f.width, f.height, ++bars_num);
+    return false;
+}
+
 }  // namespace pectin::cam::uvc

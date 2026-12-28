@@ -82,7 +82,7 @@ A superscript ¹ in the [README](../README.md) refers to the results below.
 | Pi 5, single monitor | 3840 × 2160 at 60 Hz with HiDPI and 2560 × 1080 at up to 120 Hz |
 | Pi 5, built-in wireless | Scanning and joining WPA2-Personal and WPA3-Personal networks through macOS, obtaining an IP address and exchanging data |
 | Pi 5, Bluetooth | Pairing and using a Bluetooth mouse |
-| Pi 5, CSI-2 camera | QuickTime captured color video from an IMX219 on CAM0. In testing: automatic white balance and brightness at 640 × 360. |
+| Pi 5, CSI-2 camera | QuickTime captured color video from an IMX219 on CAM0. In testing: automatic white balance and brightness at 640 × 360, and no color bars during video. |
 | CM5, storage | USB startup and APFS TRIM on NVMe |
 
 [Build the runtime](runtime.md)
