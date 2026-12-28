@@ -134,8 +134,7 @@ inline constexpr uint16_t kBmcrPdown     = 0x0800u;
 inline constexpr uint16_t kBmcrIsolate   = 0x0400u;
 inline constexpr uint16_t kBmsrLink      = 0x0004u;
 inline constexpr uint16_t kBmsrAnDone    = 0x0020u;
-inline constexpr uint16_t kAdvAll        = 0x0DE1u; /* 10/100 HD+FD, PAUSE+ASYM, 802.3 selector */
-inline constexpr uint16_t kCtrl1000All   = 0x0300u; /* 1000BASE-T FD+HD */
+inline constexpr uint16_t kAdvPause      = 0x0C00u; /* PAUSE+ASYM */
 inline constexpr uint16_t kAuxCtlMiscSel = 0x0007u;
 inline constexpr uint16_t kAuxCtlMiscRd  = 0x7007u; /* SHDWSEL_MASK | MISC << 12 */
 inline constexpr uint16_t kAuxCtlWren    = 0x8000u;
@@ -235,7 +234,10 @@ struct DriverState {
     uint32_t mtu;
     uint32_t speed_mbps;
     bool full_duplex;
+    bool flow;              /* both sides use pause frames */
     bool link_up;
+    int medium;             /* chosen in System Settings, or automatic */
+    bool medium_changed;    /* the worker has to offer it to the link partner */
     bool promisc;
     bool running;
     bool online;
@@ -319,7 +321,7 @@ void write_mac_hw(const uint8_t mac[6]) noexcept {
 }
 
 void apply_mac_link_config(uint32_t speed_mbps, bool fdx, bool promisc) noexcept {
-    g_drv->mmio.wr32(kRegNcfgr, gem::configuration({speed_mbps, fdx}, promisc));
+    g_drv->mmio.wr32(kRegNcfgr, gem::configuration({speed_mbps, fdx, g_drv->flow}, promisc));
 }
 
 /* An MDIO read with nobody driving MDIO (PHY absent / held in reset) returns 0xFFFF. */
@@ -359,7 +361,7 @@ void post_link_event(bool up) noexcept {
     }
 }
 
-bool poll_phy_link(bool log_changes) noexcept {
+bool poll_phy_link(bool log_changes, bool restarted = false) noexcept {
     /* Read BMSR twice (link-down bit is latch-low per IEEE 802.3) */
     (void)mdio_read(g_phy_addr, kMiiBmsr);
     const int bmsr = mdio_read(g_phy_addr, kMiiBmsr);
@@ -374,18 +376,22 @@ bool poll_phy_link(bool log_changes) noexcept {
         }
     }
     /* Never trust an all-ones BMSR: its LINK bit would claim a link that does not exist. */
-    const bool up = phy_ok && ((bmsr & kBmsrLink) != 0);
+    const bool up = phy_ok && !restarted && ((bmsr & kBmsrLink) != 0);
 
     const int aux = up ? mdio_read(g_phy_addr, kBcmAuxStatus) : -1;
-    const auto mode = gem::negotiated(aux, {g_drv->speed_mbps, g_drv->full_duplex});
+    const int lpa = up ? mdio_read(g_phy_addr, kMiiLpa) : -1;
+    const bool pause = iface::advertise(g_drv->medium).base & kAdvPause;
+    const auto mode = gem::negotiated(aux, lpa, pause, {g_drv->speed_mbps, g_drv->full_duplex, g_drv->flow});
     const auto spd = mode.mbps;
     const auto fdx = mode.full;
 
     const bool link_changed = (up != g_drv->link_up);
-    const bool changed = link_changed || (spd != g_drv->speed_mbps) || (fdx != g_drv->full_duplex);
+    const bool changed = link_changed || (spd != g_drv->speed_mbps) || (fdx != g_drv->full_duplex) ||
+                         (mode.flow != g_drv->flow);
     g_drv->link_up = up;
     g_drv->speed_mbps = spd;
     g_drv->full_duplex = fdx;
+    g_drv->flow = mode.flow;
 
     if (changed) {
         apply_mac_link_config(spd, fdx, g_drv->promisc);
@@ -395,7 +401,6 @@ bool poll_phy_link(bool log_changes) noexcept {
         update_timesync_link(up, spd);
         if (log_changes && g_drv->link_logs < kLinkLogMax) {
             g_drv->link_logs++;
-            const int lpa = up ? mdio_read(g_phy_addr, kMiiLpa) : -1;
             const int st1000 = up ? mdio_read(g_phy_addr, kMiiStat1000) : -1;
             klog("[pectin:ethernet] Link %s: %u Mbps %s-duplex (PHY BMSR=0x%04x AUX=0x%04x LPA=0x%04x "
                  "STAT1000=0x%04x NCFGR=0x%08x NSR=0x%08x)\n",
@@ -511,6 +516,18 @@ uint32_t phy_wait_id() noexcept {
     return 0xFFFFFFFFu;
 }
 
+/* Offer the link partner a medium, or every one for automatic, and (re)start autonegotiation. */
+void phy_advertise(int medium) noexcept {
+    const auto offer = iface::advertise(medium);
+    mdio_write(g_phy_addr, kMiiAdv, offer.base);
+    const int c1000 = mdio_read(g_phy_addr, kMiiCtrl1000);
+    mdio_write(g_phy_addr, kMiiCtrl1000,
+               static_cast<uint16_t>((mdio_val_ok(c1000) ? (c1000 & ~0x0300) : 0) | offer.gigabit));
+    const int bmcr = mdio_read(g_phy_addr, kMiiBmcr);
+    mdio_write(g_phy_addr, kMiiBmcr, static_cast<uint16_t>(
+        ((mdio_val_ok(bmcr) ? bmcr : 0) & ~(kBmcrPdown | kBmcrIsolate)) | kBmcrAnEnable | kBmcrAnRestart));
+}
+
 /* Linux bcm54213pe_config_init() for phy-mode "rgmii-id" + eee-broken-* + genphy autoneg */
 void phy_configure() noexcept {
     /* RGMII RX clock skew on (auxctl MISC shadow, bit 8) */
@@ -533,23 +550,15 @@ void phy_configure() noexcept {
     mdio_write(g_phy_addr, kMiiMmdCtrl, 0x4007u);
     mdio_write(g_phy_addr, kMiiMmdData, 0x0000u);
 
-    /* Advertise 10/100/1000 + pause and (re)start autonegotiation */
-    mdio_write(g_phy_addr, kMiiAdv, kAdvAll);
-    const int c1000 = mdio_read(g_phy_addr, kMiiCtrl1000);
-    mdio_write(g_phy_addr, kMiiCtrl1000,
-               static_cast<uint16_t>((mdio_val_ok(c1000) ? (c1000 & ~0x0300) : 0) | kCtrl1000All));
-    const int bmcr = mdio_read(g_phy_addr, kMiiBmcr);
-    const uint16_t bmcr_new = static_cast<uint16_t>(
-        ((mdio_val_ok(bmcr) ? bmcr : 0) & ~(kBmcrPdown | kBmcrIsolate)) | kBmcrAnEnable | kBmcrAnRestart);
-    mdio_write(g_phy_addr, kMiiBmcr, bmcr_new);
+    phy_advertise(g_drv->medium);
 
     mdio_write(g_phy_addr, kBcmAuxCtl, kAuxCtlMiscRd);
     const int misc2 = mdio_read(g_phy_addr, kBcmAuxCtl);
     mdio_write(g_phy_addr, kBcmShadow1c, static_cast<uint16_t>(kShdClkCtl << 10));
     const int clkctl2 = mdio_read(g_phy_addr, kBcmShadow1c);
-    klog("[pectin:ethernet] PHY setup: BMCR 0x%04x->0x%04x ADV=0x%04x CTRL1000=0x%04x AUXMISC=0x%04x "
+    klog("[pectin:ethernet] PHY setup: ADV=0x%04x CTRL1000=0x%04x AUXMISC=0x%04x "
          "CLKCTL=0x%04x (rgmii-id: rxskew=%u gtxdly=%u) autoneg restarted\n",
-         bmcr & 0xFFFF, bmcr_new, mdio_read(g_phy_addr, kMiiAdv) & 0xFFFF,
+         mdio_read(g_phy_addr, kMiiAdv) & 0xFFFF,
          mdio_read(g_phy_addr, kMiiCtrl1000) & 0xFFFF, misc2 & 0xFFFF, clkctl2 & 0x3FF,
          (misc2 & kAuxCtlRxSkew) ? 1u : 0u, (clkctl2 & kShdGtxClkEn) ? 1u : 0u);
 }
@@ -995,7 +1004,16 @@ errno_t macb_ioctl(ifnet_t interface, unsigned long command, void *payload) noex
         case iface::Operation::Delegate:
             return kpi_ether_ioctl(interface, static_cast<uint32_t>(command), payload);
         case iface::Operation::Media:
-            return iface::report(request, payload, d.link_up, {d.speed_mbps, d.full_duplex}, kpi_copyout);
+            return iface::report(request, payload, d.medium, d.link_up, {d.speed_mbps, d.full_duplex, d.flow},
+                                 kpi_copyout);
+        case iface::Operation::Select: {
+            const int medium = iface::medium(payload, d.medium);
+            if (!medium) return 22;
+            d.medium = medium;
+            __atomic_store_n(&d.medium_changed, true, __ATOMIC_RELEASE);
+            wake_worker(d);
+            break;
+        }
         case iface::Operation::Flags:
             configure_interface(d, interface);
             break;
@@ -1123,9 +1141,12 @@ void interrupt_worker_thread(void *) {
         }
         const uint64_t now = now_usec();
         const uint64_t phy_period = d.link_up ? 2000000ULL : 500000ULL;
-        if (now - last_phy_us >= phy_period) {
+        // A restart takes the link down, even if the next check comes after it is back.
+        const bool chosen = __atomic_exchange_n(&d.medium_changed, false, __ATOMIC_ACQ_REL);
+        if (chosen) phy_advertise(d.medium);
+        if (chosen || now - last_phy_us >= phy_period) {
             last_phy_us = now;
-            poll_phy_link(true);
+            poll_phy_link(true, chosen);
         }
         log_stats_if_due(now);
         if (rx_n || tx_n) continue;   // keep draining with the GEM masked
@@ -1323,6 +1344,7 @@ bool register_ethernet() noexcept {
          g_drv->mac[0], g_drv->mac[1], g_drv->mac[2],
          g_drv->mac[3], g_drv->mac[4], g_drv->mac[5],
          static_cast<unsigned long long>(g_drv->dma_hi_mask));
+    g_drv->medium = iface::automatic;
     if (g_drv->phy_ok) {
         phy_configure();
     }

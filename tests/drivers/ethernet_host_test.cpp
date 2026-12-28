@@ -2,6 +2,7 @@
 #include "queue_memory.hpp"
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 using namespace pectin::eth::gem;
 
@@ -75,13 +76,24 @@ static void link() {
     phy = {};
     phy.stuck = 1;
     assert(access(phy, delay, Operation::write, 1, 1) < 0 && phy.writes == 1 && phy.delays == 10001);
-    const Mode previous{100, false};
-    assert(negotiated(-1, previous).mbps == 100 && !negotiated(0xffff, previous).full);
-    assert(negotiated(2 << 8, previous).mbps == 10 && negotiated(2 << 8, previous).full);
-    assert(negotiated(3 << 8, previous).mbps == 100 && !negotiated(3 << 8, previous).full);
-    assert(negotiated(7 << 8, previous).mbps == 1000 && negotiated(7 << 8, previous).full);
-    assert(configuration({1000, true}, false) == 0x01d6a542);
-    assert(configuration({100, false}, true) == 0x01d6a151);
+    const Mode previous{100, true, true};
+    const auto kept = [](Mode mode) { return mode.mbps == 100 && mode.full && mode.flow; };
+    assert(kept(negotiated(-1, -1, true, previous)) && kept(negotiated(0xffff, 0xffff, true, previous)));
+    constexpr struct { unsigned mbps; bool full; } modes[] = {
+        {1000, true}, {10, false}, {10, true}, {100, false}, {1000, true}, {100, true}, {1000, false}, {1000, true}
+    };
+    for (unsigned code = 0; code < 8; ++code) {
+        // Both sides have to offer pause frames, and only a full-duplex link has them.
+        for (int partner : {0x01e1, 0x05e1, 0x09e1, 0x0de1}) {
+            const auto mode = negotiated(code << 8, partner, true, previous);
+            assert(mode.mbps == modes[code].mbps && mode.full == modes[code].full);
+            assert(mode.flow == (mode.full && partner != 0x01e1));
+            assert(!negotiated(code << 8, partner, false, previous).flow);
+        }
+    }
+    assert(configuration({1000, true, true}, false) == 0x01d6a542);
+    assert(configuration({1000, true, false}, false) == 0x01d68542);
+    assert(configuration({100, false, false}, true) == 0x01d68151);
 }
 
 struct Sink {

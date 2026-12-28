@@ -103,27 +103,34 @@ int access(Registers &regs, Delay delay, Operation op, unsigned phy, unsigned re
 struct Mode {
     uint32_t mbps;
     bool full;
+    bool flow = false;
 };
 
-// BCM54213PE AUXSTATUS[10:8]. Preserve link settings on MDIO read failure.
-constexpr Mode negotiated(int aux, Mode previous) noexcept {
+// BCM54213PE AUXSTATUS[10:8], and the partner's pause bits in register 5 if this side offered
+// pause frames too. Preserve link settings on MDIO read failure.
+constexpr Mode negotiated(int aux, int partner, bool pause, Mode previous) noexcept {
     constexpr Mode modes[] = {
         {1000, true}, {10, false}, {10, true}, {100, false},
         {1000, true}, {100, true}, {1000, false}, {1000, true}
     };
-    if (aux < 0 || aux == 0xffff) return {previous.mbps ? previous.mbps : 1000, previous.full};
-    return modes[(aux >> 8) & 7];
+    if (aux < 0 || aux == 0xffff) return {previous.mbps ? previous.mbps : 1000, previous.full, previous.flow};
+    Mode mode = modes[(aux >> 8) & 7];
+    if (partner < 0 || partner == 0xffff) mode.flow = previous.flow;
+    else mode.flow = partner & 0x0c00;
+    mode.flow = mode.flow && pause && mode.full;
+    return mode;
 }
 
 constexpr uint32_t mdc_div96 = 5u << 18;
 
 constexpr uint32_t configuration(Mode link, bool promiscuous) noexcept {
     // 128-bit bus, two-byte RX offset, checksum offload, strip FCS,
-    // multicast hash, large frames, pause control without copying pauses.
+    // multicast hash, large frames, pause frames not copied to memory.
     constexpr auto common = mdc_div96 | (2u << 21) | (2u << 14) | (1u << 24) | (1u << 17) |
-                            (1u << 6) | (1u << 8) | (1u << 13) | (1u << 23);
+                            (1u << 6) | (1u << 8) | (1u << 23);
     const auto speed = link.mbps == 1000 ? 1u << 10 : uint32_t(link.mbps == 100);
-    return common | speed | (uint32_t(link.full) << 1) | (uint32_t(promiscuous) << 4);
+    return common | speed | (uint32_t(link.full) << 1) | (uint32_t(link.flow) << 13) |
+           (uint32_t(promiscuous) << 4);
 }
 
 } // namespace pectin::eth::gem
