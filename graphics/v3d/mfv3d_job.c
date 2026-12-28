@@ -1419,6 +1419,39 @@ emit_var_flags(struct mf_cl *bcl, uint32_t n, const uint32_t *flags,
    return any;
 }
 
+static bool
+stencil_keeps(const struct mf_stencil_face *f)
+{
+   return f->func == MF_COMPARE_ALWAYS && f->depth_fail_op == MF_STENCIL_KEEP;
+}
+
+/* What the early depth test can do for a draw (v3dv_pipeline.c v3dv_compute_ez_state). Fragment
+ * functions cannot write to memory yet. Once they can, the compiler has to be told (info.num_ssbos),
+ * or hidden pixels would lose their writes. */
+static enum mf_early_depth
+draw_early_depth(const struct mf_draw *draw)
+{
+   const struct v3d_fs_prog_data *fs = (const void *)draw->pipeline->fs.prog_data;
+   if (!draw->depth_enable || (fs->writes_z && !fs->writes_z_from_fep))
+      return MF_EARLY_DEPTH_NONE;
+   if (draw->stencil_enable && (!stencil_keeps(&draw->stencil_front) ||
+                                (draw->stencil_two_sided && !stencil_keeps(&draw->stencil_back))))
+      return MF_EARLY_DEPTH_NONE;
+   switch (draw->depth_func) {
+   case MF_COMPARE_LESS:
+   case MF_COMPARE_LEQUAL:
+      return MF_EARLY_DEPTH_LESS;
+   case MF_COMPARE_GREATER:
+   case MF_COMPARE_GEQUAL:
+      return MF_EARLY_DEPTH_GREATER;
+   case MF_COMPARE_EQUAL:
+   case MF_COMPARE_NEVER:
+      return MF_EARLY_DEPTH_EITHER;
+   default:
+      return MF_EARLY_DEPTH_NONE;
+   }
+}
+
 bool
 mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
 {
@@ -1643,6 +1676,11 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
       mf_job_add_bo(job, draw->vb.bo);
    for (uint32_t i = 0; i < draw->used_count; i++)
       mf_job_add_bo(job, draw->used[i]);
+
+   /* The first draw with a direction decides. The GPU itself leaves out later draws that need the other one. */
+   const enum mf_early_depth early = draw_early_depth(draw);
+   if (job->early_depth <= MF_EARLY_DEPTH_EITHER && early > job->early_depth)
+      job->early_depth = early;
 
    /* Per-draw binning state (v3dvx_cmd_buffer.c / v3dx_emit.c subsets). */
    struct mf_cl *bcl = &job->bcl;
@@ -2511,8 +2549,17 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
     * ZS_CLEAR_VALUES the last. */
    const bool zs_needs_load = job->zs[0].load || job->zs[1].load;
    const bool zs_needs_store = job->zs[0].store || job->zs[1].store;
+   /* The early depth test can start with wrong values when depth is loaded. Mesa names two cases
+    * (GFXH-1918): an odd width or height, and 16-bit depth with 4 samples. Measured on a Pi 5:
+    * 32-bit depth with 4 samples also gives wrong pixels when loaded from rows, but not from tiles. */
+   const bool early_depth_wrong =
+      job->zs[0].load && (job->width % 2 || job->height % 2 ||
+                          (job->msaa && (job->zs_format == MF_FORMAT_D16 ||
+                                         job->zs[0].surf.tiling == MF_TILING_RASTER)));
    mf_cl_emit(rcl, TILE_RENDERING_MODE_CFG_COMMON, config) {
-      config.early_z_disable = true;
+      config.early_z_disable = !job->has_zs || job->early_depth == MF_EARLY_DEPTH_NONE || early_depth_wrong;
+      config.early_z_test_and_update_direction = job->early_depth == MF_EARLY_DEPTH_GREATER ? EARLY_Z_DIRECTION_GT_GE
+                                                                                            : EARLY_Z_DIRECTION_LT_LE;
       config.depth_buffer_disable = false;
       if (job->has_zs) {
          config.internal_depth_type = internal_depth_type(job->zs_format);
