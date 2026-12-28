@@ -9,6 +9,7 @@ if os.environ.get("PECTIN_PROBES_DIR"): sys.path.insert(0, os.environ["PECTIN_PR
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from image import BootArguments, ImageLayout, align64, keep_panic_log
 from appledt import DeviceTree, Property
+from heat_sensor import add_heat_sensor
 from usb_bridge import add_usb_bridge
 from nvram import NVRAMBootSpec, empty_bank
 
@@ -408,6 +409,7 @@ def main():
     if offset < 0 or kc_blob[offset:offset + 4096] != struct.pack("<3I", 0, 0, 0x83e80008).ljust(4096, b"\0"):
         raise ValueError("Missing linked Apple USB MSI frame")
     add_usb_bridge(dt, frame_pa)
+    add_heat_sensor(dt)
     # /product/util is the Apple Virtual Platform util-storage region map. Only
     # AppleVirtIOUtilStorageDevice consumes it (it matches a VirtIO device the Pi does not have:
     # 0 instances), but AppleNVMe.framework's AppleNVMeDeviceSupportsPanicLogAccess() returns 1

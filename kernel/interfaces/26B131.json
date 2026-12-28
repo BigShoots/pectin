@@ -23,6 +23,12 @@
       "count": 311,
       "constant": "kVtableSlotsAppleSMC"
     },
+    "__ZTV20AppleSMCKeysEndpoint": {
+      "count": 311,
+      "methods": {
+        "kSlotSmcReadKey": [277, "__ZN20AppleSMCKeysEndpoint17smcReadKeyWithSMCEjhyPv"]
+      }
+    },
     "__ZTV19AppleUSBAudioEngine": {
       "count": 435,
       "methods": {

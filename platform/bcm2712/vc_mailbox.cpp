@@ -76,6 +76,7 @@ struct State {
     uint32_t arm_ceiling;        // read by governor and diagnostics without the mailbox
     uint32_t core_max_hz;
     bool thermal_throttled;
+    uint32_t heat;
     bool arm_governed;
     bool irq_enabled;
     uint32_t irq_chan;
@@ -429,6 +430,13 @@ void thermal_limit_thread(void *) {
         uint32_t temp = 0;
         if (!get_temperature(&temp)) continue;
         const bool hot = clock_policy::Policy::throttled(clock_limited(), temp);
+        uint32_t throttled = 0;
+        query_no_id(kTagGetThrottled, &throttled); // zero leaves the sticky bits alone
+        const auto heat = static_cast<uint32_t>(clock_policy::heat(hot, throttled, temp));
+        if (heat != heat_level()) {
+            __atomic_store_n(&g.heat, heat, __ATOMIC_RELEASE);
+            klog("[pectin:thermal] %u mC, throttled=0x%x, heat level %u\n", temp, throttled, heat);
+        }
         if (hot == clock_limited()) continue; // sole writer
         kpi_IOLockLock(g.lock);
         __atomic_store_n(&g.thermal_throttled, hot, __ATOMIC_RELEASE);
@@ -569,6 +577,8 @@ bool get_max_clock_rate(uint32_t clk_id, uint32_t *out_hz) noexcept {
 bool get_clock_measured(uint32_t clk_id, uint32_t *out_hz) noexcept {
     return query_u32(kTagGetClockMeasured, clk_id, out_hz);
 }
+
+uint32_t heat_level() noexcept { return __atomic_load_n(&g.heat, __ATOMIC_ACQUIRE); }
 
 bool get_temperature(uint32_t *out_millic) noexcept {
     if (g.avs_tmon.valid()) {
