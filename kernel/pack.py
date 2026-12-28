@@ -542,6 +542,18 @@ def main():
     dt.children["/device-tree/arm-io"].append(mbox_path)
     dt.children[mbox_path] = []
 
+    # BCM2712 USB-C port. All supported boards' DTBs specify SPI 73, level high.
+    usb_c_path = "/device-tree/arm-io/usb-c"
+    dt.nodes[usb_c_path] = {
+        "name": Property("name", b"usb-c\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2835-usb\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x480000, 0x10000)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 105, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(usb_c_path)
+    dt.children[usb_c_path] = []
+
     # BCM2712 main gio L2 interrupt controller (PWR_GPIO). Both Pi 5 DTBs specify SPI 244, level high.
     gio_intc_path = "/device-tree/arm-io/gio-intc"
     dt.nodes[gio_intc_path] = {

@@ -59,3 +59,7 @@ pciex1_reset=0
 
 # Optional PCIe Gen 3 (may be unstable)
 #dtparam=pciex1_gen=3
+
+# USB-C port | Network connection to a computer. See docs/usb-c.md.
+# Also needs modules-load=dwc2,g_ether in cmdline.txt. Comment this out to use the port for power only.
+dtoverlay=dwc2,dr_mode=peripheral

@@ -50,6 +50,9 @@ const fan::Config &cooling() noexcept;
 // ACT LED wiring and trigger; not valid when the tree describes another layout.
 const led::Config &activity_led() noexcept;
 
+// True when config.txt makes the USB-C port a USB device.
+bool usb_c_device() noexcept;
+
 /* Read an HDMI controller's compatible string and DMA40 request from the firmware FDT. */
 const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept;
 

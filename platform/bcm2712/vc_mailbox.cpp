@@ -553,6 +553,8 @@ bool hevc_clocks_hold(uint32_t &version,volatile uint32_t *&mapping) noexcept {
     return true;
 }
 
+bool power_on(uint32_t device) noexcept { return property::power_on(call_property, device); }
+
 bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept {
     if (display_properties::clock(clk_id))
         return display_properties::set_state(call_property, clk_id, state);

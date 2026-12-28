@@ -116,6 +116,28 @@ static void selection() {
     }
 }
 
+// What the firmware can say when asked to switch on the USB-C port.
+static void power() {
+    auto ask = [](bool call, uint32_t response, uint32_t tag, uint32_t state) {
+        unsigned calls = 0;
+        const bool on = power_on([&](uint32_t *p, unsigned n) {
+            const uint32_t wanted[] = {32, 0, 0x28001, 8, 8, 3, 1, 0};
+            assert(++calls == 1 && n == 8 && !memcmp(wanted, p, sizeof wanted));
+            p[1] = response;
+            p[4] = tag;
+            p[6] = state;
+            return call;
+        }, 3);
+        assert(calls == 1);
+        return on;
+    };
+    assert(ask(true, 0x80000000, 0x80000008, 1));
+    assert(ask(true, 0x80000000, 0x80000008, 0)); // "off", as a Pi 500+ answers
+    assert(!ask(true, 0x80000001, 8, 1));         // the firmware couldn't read the request
+    assert(!ask(true, 0, 8, 1));                  // it left the request untouched
+    assert(!ask(false, 0x80000000, 0x80000008, 1));
+}
+
 static void test_clock_policy() {
     using namespace clock_policy;
     Policy p{{600000000, 2800000000u}, {400000000, 950000000}, {}};
@@ -147,5 +169,6 @@ int main() {
     queries();
     framebuffers();
     selection();
+    power();
     puts("PASS VideoCore property sizes, display selection, framebuffer negotiation, EDID and clocks");
 }

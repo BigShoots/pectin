@@ -89,6 +89,7 @@ SOURCES = [
     "nvstore_ean.cpp",
     "apple_usb.cpp",
     "apple_usb_dma.cpp",
+    "usb_device.cpp",
     "bluetooth_cyw43455.cpp",
     "sdio_bcm2712.cpp",
     "sdio_bcm2712_dat1.cpp",

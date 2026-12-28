@@ -514,6 +514,8 @@ uintptr_t kpi_IOMemoryMap_getVirtualAddress(pectin::IOMemoryMap *self);
 pectin::OSObject *kpi_IOUserClient_copyClientEntitlement(pectin::task_t task, const char *name);
 pectin::IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_withOptions(
     pectin::IOOptionBits options, size_t capacity, size_t alignment);
+pectin::IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask(
+    pectin::task_t task, pectin::IOOptionBits options, uint64_t capacity, uint64_t mask);
 void *kpi_IOBufferMemoryDescriptor_getBytesNoCopy(pectin::IOBufferMemoryDescriptor *self);
 pectin::IODirection kpi_IOMemoryDescriptor_getDirection(const pectin::IOMemoryDescriptor *self);
 pectin::IOByteCount kpi_IOMemoryDescriptor_getLength(const pectin::IOMemoryDescriptor *self);

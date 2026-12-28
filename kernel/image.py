@@ -6,7 +6,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
-# Paths on BOOT. The firmware applies the overlay to the other trees on boards with a D0 chip.
+# Paths on BOOT. The firmware applies bcm2712d0 to the other trees on boards with a D0 chip, and dwc2 when
+# config.txt turns on the USB-C port.
 DEVICE_TREES = (
     "bcm2712-rpi-5-b.dtb",
     "bcm2712d0-rpi-5-b.dtb",
@@ -14,6 +15,7 @@ DEVICE_TREES = (
     "bcm2712-rpi-cm5-cm5io.dtb",
     "bcm2712-rpi-cm5l-cm5io.dtb",
     "overlays/bcm2712d0.dtbo",
+    "overlays/dwc2.dtbo",
 )
 
 
