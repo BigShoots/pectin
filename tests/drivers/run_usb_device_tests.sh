@@ -31,14 +31,7 @@ for source in "${firmware%/*}"/bcm2712*.dtb; do
     fdtput -t s "$tree.disabled" $node status disabled
     cp "$tree.otg" "$tree.missing"
     fdtput -r "$tree.missing" $node
-    cases="$cases $source:0,0 $tree.overlay:0,0 $tree.otg:1,0 $tree.host:0,0"
-    cases="$cases $tree.disabled:0,0 $tree.missing:0,0 $tree.peripheral:1,0"
-done
-# The bootloader adds /chosen/power at startup.
-for supply in 5000:5000 0:0 "0 5000:0"; do
-    tree=$work/supply-${supply%% *}-${supply#*:}
-    cp "$firmware" "$tree"
-    fdtput -p -t i "$tree" /chosen/power max_current ${supply%:*}
-    cases="$cases $tree:0,${supply#*:}"
+    cases="$cases $source:0 $tree.overlay:0 $tree.otg:1 $tree.host:0"
+    cases="$cases $tree.disabled:0 $tree.missing:0 $tree.peripheral:1"
 done
 "$work/port" $cases

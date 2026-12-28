@@ -57,7 +57,7 @@ struct State {
     fan::Config fan_config;
     led::Config act_led;
     bool usb_c_device;
-    uint32_t supply_current;
+    supply::Supply supply;
     header::Config ports;
     bool have_boot_mode;
     bool have_partition;
@@ -425,7 +425,7 @@ const char *read_firmware_fdt() noexcept {
         g.fan_config=fan::discover(tree);
         g.act_led = led::discover(tree);
         g.usb_c_device = usb::port::enabled(tree);
-        g.supply_current = supply::rated_current(tree);
+        g.supply = supply::read(tree);
         const auto speed = tree.get("/axi/pcie@1000110000", "max-link-speed");
         g.pcie1_speed = platform::pcie::link_speed_limit(speed.bytes, speed.size);
         constexpr auto rtc = "/soc@107c000000/rpi_rtc";
@@ -551,7 +551,7 @@ const led::Config &activity_led() noexcept { return g.act_led; }
 
 bool usb_c_device() noexcept { return g.usb_c_device; }
 
-uint32_t supply_current() noexcept { return g.supply_current; }
+const supply::Supply &power_supply() noexcept { return g.supply; }
 
 bool rtc_charge_microvolts(uint32_t &microvolts) noexcept {
     if (!g.have_rtc_charge) return false;
