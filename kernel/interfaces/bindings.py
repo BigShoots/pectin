@@ -23,7 +23,6 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_sysctl_handle_opaque", "_sysctl_handle_opaque"),
     ("kpi_sysctl_unregister_oid", "_sysctl_unregister_oid"),
     ("kpi_mach_absolute_time", "_mach_absolute_time"),
-    ("kpi_mach_continuous_time", "_mach_continuous_time"),
     ("kpi_sysctl__kern_children", "_sysctl__kern_children"),
     ("kpi_ml_io_map", "_ml_io_map"),
     ("kpi_IOMallocData", "_IOMallocData"),

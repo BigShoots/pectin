@@ -324,7 +324,6 @@ extern char kpi_sysctl__kern_children[];
 extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock;
 extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock_usecs;
 uint64_t kpi_mach_absolute_time(void);
-uint64_t kpi_mach_continuous_time(void);
 uintptr_t kpi_ml_io_map(uint64_t phys_addr, uint64_t size);
 void *kpi_IOMallocData(size_t size);
 void kpi_IOFreeData(void *address, size_t size);
