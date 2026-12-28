@@ -854,20 +854,21 @@ static void film_layer() {
     static_assert(film::format(0x78343232u).film && !film::format(0x78343232u).shown && film::format(0x32767579u).film);
 
     // The numbers that macOS 27.2.1 writes for a video picture with these tags.
-    struct Tags { const char *name; uint8_t matrix, primaries, curve; bool shown; };
-    for (const Tags &t : {Tags{"BT.709", 1, 1, 1, true}, {"sRGB curve", 1, 1, 13, true}, {"gamma", 1, 1, 2, true}, {"none", 0, 0, 0, true},
-                          {"BT.601", 6, 1, 1, false}, {"SMPTE C", 6, 6, 1, false}, {"EBU", 6, 5, 1, false}, {"SMPTE 240M", 7, 1, 7, false},
-                          {"P3", 1, 12, 1, false}, {"BT.2020", 9, 9, 1, false}, {"HDR10", 9, 9, 16, false}, {"HLG", 9, 9, 18, false},
-                          {"PQ alone", 1, 1, 16, false}, {"HLG alone", 0, 0, 18, false}}) {
+    struct Tags { const char *name; uint8_t matrix, primaries, curve; bool shown, bt709; };
+    for (const Tags &t : {Tags{"BT.709", 1, 1, 1, true, true}, {"sRGB curve", 1, 1, 13, true, true}, {"gamma", 1, 1, 2, true, true}, {"none", 0, 0, 0, true, false},
+                          {"BT.601", 6, 1, 1, true, false}, {"SMPTE C", 6, 6, 1, false, false}, {"EBU", 6, 5, 1, false, false}, {"SMPTE 240M", 7, 1, 7, false, false},
+                          {"P3", 1, 12, 1, false, false}, {"BT.2020", 9, 9, 1, false, false}, {"HDR10", 9, 9, 16, false, false}, {"HLG", 9, 9, 18, false, false},
+                          {"PQ alone", 1, 1, 16, false, false}, {"HLG alone", 0, 0, 18, false, false}}) {
         uint8_t block[film::Colors::block]{};
         block[0x3a] = t.matrix, block[0x3b] = t.primaries, block[0x3c] = t.curve;
-        if (film::Colors::read(block).shown() != t.shown) { std::printf("%s\n", t.name); assert(false); }
+        const auto colors = film::Colors::read(block);
+        if (colors.shown() != t.shown || (t.shown && colors.bt709() != t.bt709)) { std::printf("%s\n", t.name); assert(false); }
     }
 
     // White, black and the three colors through each chip's own number format.
-    for (bool full : {false, true}) for (bool later : {false, true}) {
-        const auto &c = film::conversions[later][full];
-        const unsigned set = full ? 4 : 1;
+    for (bool bt709 : {false, true}) for (bool full : {false, true}) for (bool later : {false, true}) {
+        const auto &c = film::conversions[later][bt709][full];
+        const unsigned set = (full ? 3 : 0) + bt709;
         const auto at = [&](uint32_t offset) {
             for (unsigned i = 0; i < c.count; ++i) if (c.writes[i].offset == offset) return c.writes[i].value;
             assert(false); return 0u;
@@ -888,7 +889,7 @@ static void film_layer() {
                 }
             }
         };
-        const double kr = .2126, kb = .0722, kg = 1 - kr - kb, colors[][3] = {{1, 1, 1}, {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {.5, .25, .75}};
+        const double kr = bt709 ? .2126 : .299, kb = bt709 ? .0722 : .114, kg = 1 - kr - kb, colors[][3] = {{1, 1, 1}, {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {.5, .25, .75}};
         for (const auto &want : colors) {
             const double luma = kr * want[0] + kg * want[1] + kb * want[2];
             const double cb = (want[2] - luma) / (2 * (1 - kb)), cr = (want[0] - luma) / (2 * (1 - kr));
@@ -898,7 +899,7 @@ static void film_layer() {
         }
     }
 
-    film::Picture hd{1920, 1080, true, false, {0, 0, 1920, 1080}, {0, 0, 1920, 1080}, {0x2340000200ull, 0x23403f4a00ull}, {3840, 3840}};
+    film::Picture hd{1920, 1080, true, false, true, {0, 0, 1920, 1080}, {0, 0, 1920, 1080}, {0x2340000200ull, 0x23403f4a00ull}, {3840, 3840}};
     assert(hd.fits(1920, 1080) && !hd.fits(1280, 720));
     for (auto [w, h] : {std::pair{4096u, 2160u}, {3840u, 2178u}, {1919u, 1080u}, {0u, 0u}}) {
         auto other = hd; other.width = w; other.height = h; other.source = {0, 0, int(w), int(h)};
@@ -998,7 +999,7 @@ static void film_layer() {
     }
     // A film in 4K: pixel by pixel, and on smaller outputs down to one half.
     for (bool later : {false, true}) for (auto [w, h] : {std::pair{3840, 2160}, {2560, 1440}, {1920, 1080}}) {
-        film::Picture uhd{3840, 2160, true, false, {0, 0, 3840, 2160}, {0, 0, w, h}, {iommu::address(2) + 512, iommu::address(2) + 16589312}, {7680, 7680}};
+        film::Picture uhd{3840, 2160, true, false, true, {0, 0, 3840, 2160}, {0, 0, w, h}, {iommu::address(2) + 512, iommu::address(2) + 16589312}, {7680, 7680}};
         assert(uhd.fits(uint32_t(w), uint32_t(h)));
         const film::Plane p(Lists{}.base, uhd, later, 1, 0x6c0);
         const bool whole = w == 3840;

@@ -35,12 +35,12 @@ constexpr Format format(uint32_t code) noexcept {
     return {};
 }
 
-// The matrix of a plane, from the luma weights of BT.709. Calculated by the compiler: the kernel has no floating point.
+// The matrix of a plane, from the luma weights of its standard. Calculated by the compiler: the kernel has no floating point.
 struct Matrix {
     double luma, red_cr, green_cb, green_cr, blue_cb;
 };
-consteval Matrix bt709(bool full) noexcept {
-    constexpr double kr = 0.2126, kb = 0.0722, kg = 1 - kr - kb;
+consteval Matrix matrix(bool bt709, bool full) noexcept {
+    const double kr = bt709 ? 0.2126 : 0.299, kb = bt709 ? 0.0722 : 0.114, kg = 1 - kr - kb;
     const double y = full ? 1 : 255.0 / 219, c = full ? 1 : 255.0 / 224;
     return {y, 2 * (1 - kr) * c, -2 * kb * (1 - kb) / kg * c, -2 * kr * (1 - kr) / kg * c, 2 * (1 - kb) * c};
 }
@@ -56,26 +56,28 @@ struct Colors {
     uint8_t matrix, primaries, curve;
 
     static constexpr Colors read(const uint8_t (&b)[block]) noexcept { return {b[0x3a], b[0x3b], b[0x3c]}; }
-    // 1 is BT.709. The curves of HDR are 16, PQ, and 18, HLG.
-    constexpr bool shown() const noexcept { return matrix <= 1 && primaries <= 1 && curve != 16 && curve != 18; }
+    // The display converts the matrix of BT.709, 1, and of BT.601, 6, but no primaries and no curve of HDR: PQ is 16, HLG 18.
+    constexpr bool shown() const noexcept { return (matrix <= 1 || matrix == 6) && primaries <= 1 && curve != 16 && curve != 18; }
+    // A picture that names no matrix is BT.601, as it is for the GPU.
+    constexpr bool bt709() const noexcept { return matrix == 1; }
 };
 
 struct Register {
     uint32_t offset, value;
 };
-// One of six conversions in the display controller: 1 is BT.709 in video range, 4 in full range.
-constexpr unsigned conversion(bool full) noexcept { return full ? 4 : 1; }
+// One of six conversions in the display controller: BT.601, BT.709 and BT.2020, first in video range, then in full range.
+constexpr unsigned conversion(bool bt709, bool full) noexcept { return (full ? 3 : 0) + (bt709 ? 1 : 0); }
 
 struct Conversion {
     Register writes[16];
     unsigned count = 0;
 
-    consteval Conversion(bool later, bool full) noexcept : writes{} {
-        const Matrix m = bt709(full);
+    consteval Conversion(bool later, bool bt709, bool full) noexcept : writes{} {
+        const Matrix m = matrix(bt709, full);
         const double black = full ? 0 : 16;
         const auto put = [this](uint32_t offset, uint32_t value) { writes[count++] = {offset, value}; };
         if (later) { // D0: offsets before the matrix, in 12 bits. 13 bits after the point.
-            const uint32_t at = 0x200u + conversion(full) * 0x40u;
+            const uint32_t at = 0x200u + conversion(bt709, full) * 0x40u;
             const auto pair = [](uint32_t high, uint32_t low) { return (high & 0xffffu) << 16 | (low & 0xffffu); };
             const uint32_t y = fixed(m.luma, 8192);
             const uint32_t minus_black = fixed(-black, 16) & 0x1fffu, minus_middle = fixed(-128, 16) & 0x1fffu;
@@ -90,7 +92,7 @@ struct Conversion {
             put(at + 36, pair(fixed(m.blue_cb, 8192), 0));
             put(at + 40, 0xfff00000u);
         } else {     // C0: three rows of Y, Cb, Cr, unused, offset. 22 bits after the point.
-            const uint32_t at = 0xa000u + conversion(full) * 0x3000u;
+            const uint32_t at = 0xa000u + conversion(bt709, full) * 0x3000u;
             const double rows[3][3] = {{m.luma, 0, m.red_cr}, {m.luma, m.green_cb, m.green_cr}, {m.luma, m.blue_cb, 0}};
             for (unsigned r = 0; r < 3; ++r) {
                 for (unsigned c = 0; c < 3; ++c) put(at + 8 + r * 20 + c * 4, fixed(rows[r][c], 4194304));
@@ -101,8 +103,11 @@ struct Conversion {
         }
     }
 };
-inline constexpr Conversion conversions[2][2] = {{{false, false}, {false, true}}, {{true, false}, {true, true}}};
-static_assert(conversions[0][0].count == 16 && conversions[1][0].count == 10);
+// By chip, standard and range.
+inline constexpr Conversion conversions[2][2][2] = {
+    {{{false, false, false}, {false, false, true}}, {{false, true, false}, {false, true, true}}},
+    {{{true, false, false}, {true, false, true}}, {{true, true, false}, {true, true, true}}}};
+static_assert(conversions[0][0][0].count == 16 && conversions[1][0][0].count == 10);
 
 // From pixels of the desktop's mode to pixels of the output, which firmware modes do not scan out 1:1.
 constexpr scanout::Rect on_output(scanout::Rect r, uint32_t mode_width, uint32_t mode_height, uint32_t width,
@@ -115,7 +120,7 @@ constexpr scanout::Rect on_output(scanout::Rect r, uint32_t mode_width, uint32_t
 
 struct Picture {
     uint32_t width = 0, height = 0;
-    bool ten_bits = false, full_range = false;
+    bool ten_bits = false, full_range = false, bt709 = false;
     scanout::Rect source{}, destination{};
     uint64_t planes[2]{};       // brightness and color, as the display addresses them
     uint32_t pitches[2]{};
@@ -160,7 +165,7 @@ struct Plane {
                         (unity ? hvs::unity : hvs::mode(x.filter, y.filter) << 8) |
                         hvs::mode(cx.filter, cy.filter) << 5 | (p.ten_bits ? 24u : 9u);
         words[size++] = uint32_t(to.y) << 16 | uint32_t(to.x);
-        const unsigned set = conversion(p.full_range);
+        const unsigned set = conversion(p.bt709, p.full_range);
         words[size++] = desktop[2] | (later ? 1u << 19 | set << 20 : 1u << 25 | set << 16);
         if (!unity) words[size++] = (y.output - 1) << 16 | (x.output - 1);
         words[size++] = (y.input - 1) << 16 | (x.input - 1);

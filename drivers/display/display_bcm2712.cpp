@@ -2009,8 +2009,8 @@ static film::Colors film_colors(const IOSurface *surface) noexcept {
     return film::Colors::read(block);
 }
 
-static void load_film_colors(bool full_range) noexcept {
-    const auto &colors = film::conversions[g_hvs_d0][full_range];
+static void load_film_colors(const film::Picture &picture) noexcept {
+    const auto &colors = film::conversions[g_hvs_d0][picture.bt709][picture.full_range];
     for (unsigned i = 0; i < colors.count; ++i) g_hvs.wr32(colors.writes[i].offset, colors.writes[i].value);
 }
 
@@ -2059,13 +2059,14 @@ static bool show_film(DisplayState &d, MfbUcState &st, const uint32_t *in, unsig
     }
     const uint32_t code = kpi_IOSurface_getPixelFormat(surface);
     const auto format = film::format(code);
+    const auto colors = film_colors(surface);
     const auto *rect = in + 0xac / 4 + layer * 4;
-    film::Picture picture{kpi_IOSurface_getWidth(surface), kpi_IOSurface_getHeight(surface), format.ten_bits, format.full_range,
+    film::Picture picture{kpi_IOSurface_getWidth(surface), kpi_IOSurface_getHeight(surface), format.ten_bits, format.full_range, colors.bt709(),
                           {int32_t(rect[0]), int32_t(rect[1]), int32_t(rect[2]), int32_t(rect[3])},
                           film::on_output(scanout::destination(in, layer), d.logical_w, d.logical_h, d.fb.width, d.fb.height)};
     auto *memory = kpi_IOSurface_getMemoryDescriptor(surface);
     uint64_t bytes = 0;
-    if (format.shown && film_colors(surface).shown() && !d.fb.hdr_white && d.hvs_cursor_ready && picture.fits(d.fb.width, d.fb.height))
+    if (format.shown && colors.shown() && !d.fb.hdr_white && d.hvs_cursor_ready && picture.fits(d.fb.width, d.fb.height))
         bytes = film_planes(surface, memory, picture);
 
     kpi_IOLockLock(g_film.lock);
@@ -2081,8 +2082,9 @@ static bool show_film(DisplayState &d, MfbUcState &st, const uint32_t *in, unsig
     const bool shown = window != w.none;
     if (shown) {
         for (uint64_t &plane : picture.planes) plane += iommu::address(window);
-        if (g_film.layers.show != film::Layers::Show::film || g_film.picture.full_range != picture.full_range)
-            load_film_colors(picture.full_range);
+        if (g_film.layers.show != film::Layers::Show::film || g_film.picture.full_range != picture.full_range ||
+            g_film.picture.bt709 != picture.bt709)
+            load_film_colors(picture);
         g_film.picture = picture;
         w.current = window;
         g_film.layers.picture(id);
