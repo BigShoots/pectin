@@ -98,6 +98,7 @@ SOURCES = [
     "apple_usb.cpp",
     "apple_usb_dma.cpp",
     "usb_device.cpp",
+    "usb_host.cpp",
     "power_supply.cpp",
     "bluetooth_cyw43455.cpp",
     "sdio_bcm2712.cpp",
@@ -376,6 +377,7 @@ def main() -> None:
         "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
         "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
         "display_iommu.cpp", "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
+        "usb_host.cpp",
     }
     active_sources = [s for s in SOURCES if not (native_wifi and s == "cyw43455_debug.cpp")]
     for src_name in (*active_sources, *(NATIVE_WIFI_SOURCES if native_wifi else ())):

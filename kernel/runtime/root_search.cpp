@@ -25,6 +25,7 @@
 #include "smc_pi5.hpp"
 #include "sysinfo_pi5.hpp"
 #include "usb_device.hpp"
+#include "usb_host.hpp"
 #include "v3d71_hw.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
@@ -165,6 +166,7 @@ void finish_search(bool selected) {
     hdmi_audio::register_device();
     cam::init();
     usb::port::start();
+    usb::host::start();
     supply::publish();
 }
 
