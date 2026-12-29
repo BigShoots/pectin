@@ -391,6 +391,55 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed after installation"):
             verify("disk21", identity)
 
+    def test_container_uuid(self):
+        def superblock(uid):
+            block = bytearray(4096)
+            struct.pack_into("<4sI", block, 32, b"NXSB", 4096)
+            block[0x48:0x58] = uid.bytes
+            struct.pack_into("<I", block, 0x68, 4)
+            struct.pack_into("<Q", block, 0x70, 2)
+            block[:8] = apfs.checksum(block)
+            return block
+
+        source = uuid4()
+        good, other, mapping = superblock(source), superblock(uuid4()), bytes([1]) * 4096
+        damaged = bytearray(good)
+        damaged[200] ^= 1
+        scattered = bytearray(good)
+        struct.pack_into("<I", scattered, 0x68, 1 << 31 | 4)
+        scattered[:8] = apfs.checksum(scattered)
+        # Block 1 is outside the descriptor area, like the copies left behind when a container is resized.
+        original = good + good + mapping + good + mapping + good
+        with tempfile.TemporaryDirectory() as d:
+            image = Path(d) / "macos.raw"
+            for blocks in (good + good + mapping + good + mapping + damaged,
+                           good + good + mapping + good + mapping + other,
+                           damaged + original[4096:], scattered + original[4096:],
+                           good + good + mapping * 4, mapping + original[4096:]):
+                image.write_bytes(blocks)
+                with self.assertRaises(ValueError):
+                    apfs.assign_container(image)
+                self.assertEqual(image.read_bytes(), blocks)
+            link = Path(d) / "link.raw"
+            link.symlink_to(image)
+            with self.assertRaises(ValueError):
+                apfs.assign_container(link)
+            identities = {source}
+            for _ in range(2):
+                image.write_bytes(original)
+                identity = apfs.assign_container(image)
+                identities.add(identity)
+                updated = image.read_bytes()
+                for i in range(6):
+                    block = updated[i*4096:(i+1)*4096]
+                    if i in (0, 3, 5):
+                        self.assertEqual(block[0x48:0x58], identity.bytes)
+                        self.assertEqual(block[:8], apfs.checksum(block))
+                        self.assertEqual(block[8:0x48] + block[0x58:], good[8:0x48] + good[0x58:])
+                    else:
+                        self.assertEqual(block, original[i*4096:(i+1)*4096])
+            self.assertEqual(len(identities), 3)
+
     def test_detached_role_change(self):
         with tempfile.TemporaryDirectory() as d:
             image = Path(d) / "isc.raw"
