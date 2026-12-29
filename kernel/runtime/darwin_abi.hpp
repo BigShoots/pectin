@@ -562,6 +562,7 @@ void *kpi_ifnet_softc(pectin::ifnet_t interface);
 uint16_t kpi_ifnet_flags(pectin::ifnet_t interface);
 pectin::errno_t kpi_ifnet_set_flags(pectin::ifnet_t interface, uint16_t new_flags, uint16_t mask);
 pectin::errno_t kpi_ifnet_set_eflags(pectin::ifnet_t interface, uint32_t new_flags, uint32_t mask);
+pectin::errno_t kpi_ifnet_set_wake_flags(pectin::ifnet_t interface, uint32_t properties, uint32_t mask);
 pectin::errno_t kpi_ifnet_set_offload(pectin::ifnet_t interface, pectin::ifnet_offload_t offload);
 pectin::errno_t kpi_ifnet_set_mtu(pectin::ifnet_t interface, uint32_t mtu);
 pectin::errno_t kpi_ifnet_set_addrlen(pectin::ifnet_t interface, uint8_t addrlen);

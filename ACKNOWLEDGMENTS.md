@@ -28,6 +28,10 @@ The DWC2 drivers for the [device](drivers/usb/device/dwc2.hpp) and [host](driver
 
 **Raspberry Pi’s Linux kernel** is the reference for two things. Its [card list](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/mmc/core/quirks.h) names the microSD cards that queue commands reliably and those with a broken cache, which [Pectin’s policy](drivers/storage/sdhci/card_queue.hpp) follows. Its [host driver](https://github.com/raspberrypi/linux/blob/ba32401d1a428be5a16e4900d03ec8334f8e5a42/drivers/mmc/host/sdhci-brcmstb.c) shows how the BCM2712 connects its command queue. Pectin takes these facts and none of the code, which is under the GPL.
 
+## Wake on LAN
+
+The order of the steps that [prepare the network chip for sleep](drivers/ethernet/wake.hpp) and undo it comes from the [Cadence Ethernet driver](https://github.com/raspberrypi/linux/blob/db05c4420caaaac9346a91f9f7380fc96ed0a62d/drivers/net/ethernet/cadence/macb_main.c) in Linux, as do the register names. No code was copied.
+
 ## Board pictures
 
 The picture of the Raspberry Pi 5 in [PectinTypes.bundle](platform/PectinTypes.bundle/) is rendered from Raspberry Pi’s [3D model](https://pip-assets.raspberrypi.com/categories/892-raspberry-pi-5/documents/RP-010082-CA-1-rpi-5%203D%20STEP%20-%20With%20Graphics%20large%20file.zip) (SHA-256 `1b38b554a317411bc60604f066ae004273e6c857778ecf997925ea0b56b44e0b`), copyright 2026 Raspberry Pi Ltd, under the [MIT license](third_party/licenses/raspberry-pi.txt), with a circle in place of the logo.

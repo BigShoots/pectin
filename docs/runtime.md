@@ -271,9 +271,17 @@ To reset NVRAM, delete the file while the drive is connected to another computer
 
 macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with `SYSTEM_SUSPEND`. Trusted Firmware-A has no suspend for the Pi 5, so the [EL2 code](../kernel/shim/el2.c) handles both. It parks the cores, masks every interrupt except the wake sources and idles the last core. Memory, clocks and devices keep their power, so this saves less than sleep on a Mac.
 
-- **Waking.** The power button, a USB keyboard and a USB mouse are wake sources. [USB stays on](apple-usb.md#sleep) for that. The network and scheduled wakes don't wake the Pi yet. A driver registers a wake source with the hypervisor call `0x77770009`. Without one, a sleep ends at once.
-- **Automatic sleep.** macOS can now also sleep by itself when idle, as set in System Settings > Energy. A Pi that is used over the network has to be kept awake there.
+- **Waking.** The power button, a USB keyboard and a USB mouse are wake sources. [USB stays on](apple-usb.md#sleep) for that. Ethernet is one too if [Wake on LAN](#wake-on-lan) is on. Scheduled wakes don't wake the Pi yet. A driver registers a wake source with the hypervisor call `0x77770009`. Without one, a sleep ends at once.
+- **Automatic sleep.** macOS can now also sleep by itself when idle, as set in System Settings > Energy. A Pi that is used over the network has to be kept awake there, or woken with [Wake on LAN](#wake-on-lan).
 - **Watchdog.** The [hardware watchdog](uart.md) is off during sleep, because no core runs to refill it. It starts again with the full 15 seconds before macOS continues. A Pi that hangs while asleep doesn't restart by itself.
+
+#### Wake on LAN
+
+A magic packet wakes a sleeping Pi through its network cable. It follows **Wake for network access** in System Settings > Energy, or `sudo pmset -a womp 1`. Any Wake on LAN program on the same network can send the packet to the Pi’s Ethernet address.
+
+- **What wakes it.** Only a magic packet with the Pi’s own address. Ordinary traffic, such as an SSH connection, doesn’t. In sleep, the [driver](../drivers/ethernet/wake.hpp) leaves only the receiver of the network chip on, and it writes nothing to memory.
+- **The screen stays off**, as on a Mac. macOS goes back to sleep after a while unless someone uses the Pi. An active SSH session keeps it awake.
+- **Limits.** It works neither over Wi-Fi nor after shutting down. macOS can ask a Bonjour sleep proxy, such as an Apple TV, to send the packet for it. That is untested, and because the Pi doesn’t wake regularly to renew the request, it can run out during a long sleep.
 
 ### Add-on drivers
 

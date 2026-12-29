@@ -198,6 +198,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_ifnet_set_flags", "_ifnet_set_flags"),
     ("kpi_ifnet_set_eflags", "_ifnet_set_eflags"),
     ("kpi_ifnet_set_offload", "_ifnet_set_offload"),
+    ("kpi_ifnet_set_wake_flags", "_ifnet_set_wake_flags"),
     ("kpi_ifnet_set_mtu", "_ifnet_set_mtu"),
     ("kpi_ifnet_set_addrlen", "_ifnet_set_addrlen"),
     ("kpi_ifnet_set_hdrlen", "_ifnet_set_hdrlen"),
