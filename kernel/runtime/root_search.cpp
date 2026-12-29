@@ -105,11 +105,12 @@ void discover_board() {
     mbox::init();
     watchdog::take_over(bootdev::watchdog_open_timeout());
     sysinfo::publish();
+    // Before the store, which looks for the startup drive and then for nvram.bin on it.
+    nvram::register_controller();
     nvstore::init();
     // Before the SD driver, which shares the LED's GPIO bank.
     if (!led::start()) klog("[pectin:led] ACT LED left as the firmware set it\n");
     rtc::register_rtc();
-    nvram::register_controller();
     sdhci::register_service();
     nvme::register_nvme();
     start_addon();

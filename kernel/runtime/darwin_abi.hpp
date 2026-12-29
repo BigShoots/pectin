@@ -438,6 +438,7 @@ bool kpi_IORegistryEntry_init(pectin::IORegistryEntry *self, pectin::OSDictionar
 extern const pectin::OSMetaClass kpi_gMetaClass_IORegistryEntry;
 extern const pectin::IORegistryPlane *kpi_gIODTPlane;
 bool kpi_IORegistryEntry_setPropStr(void *self, const char *key, const char *val);
+void kpi_IORegistryEntry_removeProperty(void *self, const char *key);
 bool kpi_IORegistryEntry_setPropU64(void *self, const char *key, uint64_t val, unsigned int bits);
 bool kpi_IORegistryEntry_setPropBool(void *self, const char *key, bool val);
 bool kpi_IORegistryEntry_setPropObj(void *self, const char *key, pectin::OSObject *val);

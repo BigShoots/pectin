@@ -163,7 +163,7 @@ int main(int argc, char **argv) {
     assert(pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags) == result);
     if (scenario == "normal" || scenario == "unavailable") {
         vector<string_view> once{"check", "host", "tree", "console", "rp1", "mac", "sync", "keystore", "aes", "mailbox",
-                                 "take over", "board", "store", "led", "rtc", "nvram", "sd", "nvme"};
+                                 "take over", "board", "nvram", "store", "led", "rtc", "sd", "nvme"};
 #ifdef FILLED_SLOT
         once.push_back("add-on");
 #endif

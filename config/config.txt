@@ -46,6 +46,9 @@ dtparam=spi=on
 kernel=kernel_2712.img
 kernel_address=0x80000
 
+# Load the settings that macOS keeps in NVRAM. See docs/runtime.md.
+initramfs nvram.bin 0x08000000
+
 # Stage 1 and the macOS console use opaque 32-bit pixels.
 framebuffer_depth=32
 framebuffer_ignore_alpha=1

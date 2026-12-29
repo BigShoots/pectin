@@ -299,6 +299,7 @@ class Tests(unittest.TestCase):
                 self.assertEqual((work / "boot/cmdline.txt").read_text(),
                                  f"console=serial0,115200 quiet root=PARTUUID={str(root).upper()} modules-load=dwc2,g_ether,snd-dummy\n")
                 self.assertTrue((work / "boot/.metadata_never_index").is_file())
+                self.assertEqual((work / "boot/nvram.bin").read_bytes(), layout.empty_banks())
             self.assertEqual(len(roots), 2)
             self.assertFalse((runtime / "BOOT/cmdline.txt").exists())
 
@@ -316,7 +317,7 @@ class Tests(unittest.TestCase):
     def test_universal_boot_settings(self):
         profile = (prepare.ROOT / "config/config.txt").read_text().splitlines()
         boards = ("[board-type=0x17]", "[pi500]", "[cm5]")
-        common = ["kernel=kernel_2712.img", "kernel_address=0x80000", "uart_2ndstage=0",
+        common = ["kernel=kernel_2712.img", "kernel_address=0x80000", "initramfs nvram.bin 0x08000000", "uart_2ndstage=0",
                   "framebuffer_depth=32", "framebuffer_ignore_alpha=1",
                   "pciex4_reset=0", "dtparam=pciex1", "pciex1_reset=0",
                   "dtoverlay=dwc2,dr_mode=peripheral"]

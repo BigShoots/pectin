@@ -233,7 +233,8 @@
       "constant": "kVtableSlotsIONVRAMController",
       "methods": {
         "kSlotNvramRegisterService": [188, "__ZN17IONVRAMController15registerServiceEj"],
-        "kSlotNvramSync": [272, "__ZN17IONVRAMController4syncEv"],
+        "kSlotNvramSelect": [273, "__ZN17IONVRAMController6selectEj"],
+        "kSlotNvramEraseBank": [274, "__ZN17IONVRAMController9eraseBankEv"],
         "kSlotNvramRead": [275, "___cxa_pure_virtual"],
         "kSlotNvramWrite": [276, "___cxa_pure_virtual"]
       }
