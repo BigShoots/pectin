@@ -111,7 +111,7 @@ constexpr uint32_t kStatusFull = 0x100, kStatusLow = 0x200, kStatusHigh = 0x300,
 
 constexpr IOReturn error(uint32_t code) noexcept { return static_cast<IOReturn>(code); }
 constexpr IOReturn kTimeout = error(0xe00002d6), kNoPower = error(0xe00002e3), kOverrun = error(0xe00002e8),
-                   kNotResponding = error(0xe00002ed), kStalled = error(0xe000404f);
+                   kNotResponding = error(0xe00002ed), kNoBandwidth = error(0xe00002ec), kStalled = error(0xe000404f);
 
 template<class Result, class... Arguments>
 Result call(const void *object, uint32_t slot, Arguments... arguments) noexcept {
@@ -162,6 +162,11 @@ struct Pipe {
     platform::UncachedDmaRegion memory;
 };
 
+// The high speed hub that translates for a low or full speed device, and the port there
+struct Route {
+    uint8_t hub, port;
+};
+
 struct State {
     Bus bus;
     alignas(Core) uint8_t core[sizeof(Core)];
@@ -172,6 +177,7 @@ struct State {
     uint64_t *controller_methods, *port_methods;
     AppleUSBHostController *controller;
     AppleUSBHostPort *port;
+    Route route[128]; // by device address
     Pipe *pipes;
     Request *spare;
     IOReturn abort_status;
@@ -249,6 +255,10 @@ Target target(const uint8_t *endpoint, uint32_t speed, uint16_t address) noexcep
     t.speed = core_speed(speed);
     t.packet = size & 0x7ff;
     t.burst = 1;
+    if (t.speed != Speed::high && address < 128) {
+        t.hub = g.route[address].hub;
+        t.hub_port = g.route[address].port;
+    }
     if (!t.periodic()) return t;
     const uint32_t every = endpoint[6] ? endpoint[6] : 1;
     if (t.speed == Speed::high) {
@@ -279,12 +289,14 @@ IOReturn open_pipe(const PipeArguments &a, uint32_t speed, uint16_t address, IOU
         new (p) Pipe{};
         if (!where.valid()) why = kIOReturnBadArgument;
         else if (where.type == dwc2::Type::isochronous) why = kIOReturnUnsupported;
-        else if (p->memory.alloc(where.memory_bytes(), 4096, 0xffffffff) &&
-                 core().open(p->core, where, {p->memory.as<uint8_t>(), static_cast<uint32_t>(p->memory.phys)})) {
-            p->apple = result = apple;
-            p->next = g.pipes;
-            g.pipes = p;
-            return kIOReturnSuccess;
+        else if (p->memory.alloc(where.memory_bytes(), 4096, 0xffffffff)) {
+            if (core().open(p->core, where, {p->memory.as<uint8_t>(), static_cast<uint32_t>(p->memory.phys)})) {
+                p->apple = result = apple;
+                p->next = g.pipes;
+                g.pipes = p;
+                return kIOReturnSuccess;
+            }
+            why = kNoBandwidth;
         }
         p->memory.release();
         kpi_IOFreeData(p, sizeof(Pipe));
@@ -406,6 +418,19 @@ IOReturn pause_pipes(IOUSBHostDevice *device, bool on) noexcept {
 }
 IOReturn suspend_pipes(void *, IOUSBHostDevice *device) noexcept { return pause_pipes(device, true); }
 IOReturn resume_pipes(void *, IOUSBHostDevice *device) noexcept { return pause_pipes(device, false); }
+
+// macOS says where a device is before it opens its pipes, first for address 0. Below a hub of full speed, the high
+// speed hub further up does the translating.
+IOReturn set_route(void *, uint16_t address, uint32_t speed, uint16_t hub, uint32_t port) noexcept {
+    if (address > 127 || hub > 127 || port > 127) return kIOReturnBadArgument;
+    Route route{};
+    if (speed != 2 && hub) {
+        route = g.route[hub];
+        if (!route.hub) route = {static_cast<uint8_t>(hub), static_cast<uint8_t>(port)};
+    }
+    g.route[address] = route;
+    return kIOReturnSuccess;
+}
 
 // An address stays taken as long as it has pipes.
 bool address_in_use(void *, uint16_t address) noexcept {
@@ -602,6 +627,7 @@ bool make_classes() noexcept {
     set_vslot(c, kpi::kSlotUsbHcGetRawMicroFrameCount, microframes);
     set_vslot(c, kpi::kSlotUsbHcMakeMicroframeNumber, make_microframe);
     set_vslot(c, kpi::kSlotUsbHcGenerateRawRefMicroframe, reference_microframe);
+    set_vslot(c, kpi::kSlotUsbHc20SetRoute, set_route);
     set_vslot(c, kpi::kSlotUsbHc20CreateAddressPipe, create_address_pipe);
     set_vslot(c, kpi::kSlotUsbHc20AddressInUse, address_in_use);
 

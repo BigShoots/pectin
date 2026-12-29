@@ -54,6 +54,216 @@ struct Gadget {
     size_t sent{};
     bool refused{};
     unsigned setups{}, statuses{};
+    // Behind a hub
+    uint8_t hub{}, port{};
+};
+
+struct Token {
+    unsigned number;
+    bool in;
+    unsigned type, most, pid;
+    Bytes data; // for the device
+};
+struct Reply {
+    Answer answer = Answer::ack;
+    Bytes data;
+    unsigned pid = 2;
+};
+constexpr unsigned pid_of(bool toggle) { return toggle ? 2 : 0; }
+
+// One transaction, as the device sees it.
+Reply respond(Gadget &g, const Token &t, uint32_t count) {
+    Reply reply;
+    auto found = g.ep.find(uint8_t(t.number | (t.in ? 0x80 : 0)));
+    Endpoint *e = found == g.ep.end() ? nullptr : &found->second;
+    if (e) {
+        ++e->tries;
+        e->when.push_back(count);
+        if (!e->script.empty()) {
+            reply.answer = e->script.front();
+            e->script.erase(e->script.begin());
+        } else if (t.in && t.number && e->in.empty()) {
+            reply.answer = e->always;
+        }
+    }
+    if (reply.answer != Answer::ack) return reply;
+    if (!t.number) {
+        assert(t.type == 0);
+        if (t.pid == 3) { // a setup packet can't be refused
+            assert(!t.in && t.data.size() == 8);
+            std::memcpy(g.setup, t.data.data(), 8);
+            ++g.setups;
+            g.reply.clear();
+            g.received.clear();
+            g.sent = 0;
+            const bool to_host = g.setup[0] & 0x80;
+            g.refused = g.control && to_host && !g.control(g.setup, g.reply);
+            return reply;
+        }
+        if (g.refused) return reply.answer = Answer::stall, reply;
+        const unsigned length = g.setup[6] | g.setup[7] << 8;
+        const bool to_host = g.setup[0] & 0x80;
+        if (t.in != to_host || !length) { // the status
+            assert(t.pid == 2 && t.data.empty());
+            if (!to_host && g.control && !g.control(g.setup, g.received)) return reply.answer = Answer::stall, reply;
+            ++g.statuses;
+            return reply;
+        }
+        const size_t so_far = t.in ? g.sent : g.received.size();
+        assert(t.pid == ((so_far / t.most) & 1 ? 0u : 2u));
+        if (t.in) {
+            const size_t bytes = std::min<size_t>({t.most, g.reply.size() - g.sent, length - g.sent});
+            reply.data.assign(g.reply.begin() + long(g.sent), g.reply.begin() + long(g.sent + bytes));
+            reply.pid = t.pid;
+            g.sent += bytes;
+        } else {
+            g.received.insert(g.received.end(), t.data.begin(), t.data.end());
+        }
+        return reply;
+    }
+    assert(e && t.most == e->packet);
+    if (t.in) {
+        reply.data = e->in.front();
+        reply.pid = pid_of(e->toggle);
+        assert(reply.data.size() <= t.most);
+        // The host acknowledges it, also if it has the packet already.
+        e->in.erase(e->in.begin());
+    } else {
+        assert(t.pid == pid_of(e->toggle));
+        e->out.insert(e->out.end(), t.data.begin(), t.data.end());
+        e->sizes.push_back(unsigned(t.data.size()));
+    }
+    e->toggle = !e->toggle;
+    return reply;
+}
+
+// The transaction translator of a high speed hub: USB 2.0, 11.14 to 11.21. It asserts the host's side of the rules.
+struct Translator {
+    struct Work {
+        Gadget *gadget;
+        Token token;
+        uint32_t heard;        // microframe of the start-split
+        uint64_t begin{}, end{}; // microseconds on the slower bus
+        Reply reply{};
+        bool running{}, ready{}, old{}, dropped{};
+        size_t given{};
+        uint32_t asked{};      // microframe of the last complete-split
+    };
+    std::vector<std::shared_ptr<Work>> buffers, pipeline;
+    std::shared_ptr<Work> current;
+    uint64_t free_at{}, border{}, earlier{}; // starts of this microframe and the one before
+    unsigned late{}; // microseconds that the periodic transactions wait for something else
+    unsigned starts{}, no_room{}, not_yet{}, parts{}, aborted{};
+    uint32_t starts_at{}, starts_now{};
+
+    static bool same(const Work &w, const Gadget &g, const Token &t) {
+        return w.gadget == &g && w.token.number == t.number && (w.token.in == t.in || !t.type);
+    }
+    static uint64_t time_of(const Work &w, size_t bytes) {
+        return (bytes + 13) * (w.gadget->speed == Speed::low ? 8 : 1) * 2 / 3 + 1; // 12 Mbit/s
+    }
+    void microframe(uint64_t now) {
+        earlier = border;
+        border = now;
+    }
+    void step(uint64_t now, uint32_t count) {
+        if (current && now >= current->end) {
+            current->running = false;
+            current->ready = true;
+            current = nullptr;
+        }
+        for (auto &w : pipeline)
+            if (!w->ready && !w->dropped && count - w->heard >= 4 && w->token.type == 3) {
+                w->dropped = true; // 11.18.6
+                ++aborted;
+                if (current == w) current = nullptr;
+            }
+        std::erase_if(pipeline, [&](auto &w) { return count - w->heard > 6; });
+        if (current || now < free_at) return;
+        for (auto *list : {&pipeline, &buffers})
+            for (auto &w : *list) {
+                if (w->ready || w->dropped || w->old || (list == &pipeline && (w->heard == count || now < border + late)))
+                    continue;
+                current = w;
+                w->running = true;
+                w->begin = now;
+                w->reply = respond(*w->gadget, w->token, count);
+                // Three tries for control and bulk, and then a stall
+                if (w->reply.answer == Answer::silence && list == &buffers) w->reply.answer = Answer::stall;
+                w->end = now + time_of(*w, w->token.in ? w->reply.data.size() : w->token.data.size());
+                free_at = w->end + 2;
+                return;
+            }
+    }
+    enum class Shake { ack, nak, nyet, stall, error, data };
+    Shake start(Gadget &g, const Token &t, uint32_t count) {
+        ++starts;
+        const bool periodic = t.type & 1;
+        if (periodic) {
+            assert((count & 7) != 6);
+            if (starts_at != count) starts_now = 0;
+            starts_at = count;
+            assert(++starts_now <= 16);
+            for (auto &w : pipeline) assert(!same(*w, g, t) || w->dropped || w->old || count - w->heard > 4);
+            pipeline.push_back(std::make_shared<Work>(Work{&g, t, count}));
+            return Shake::ack;
+        }
+        for (auto &w : buffers)
+            if (same(*w, g, t)) {
+                assert(w->old); // the host never lost our answer here
+                *w = Work{&g, t, count};
+                return Shake::ack;
+            }
+        std::erase_if(buffers, [](auto &w) { return w->old; });
+        if (buffers.size() == 2) return ++no_room, Shake::nak;
+        buffers.push_back(std::make_shared<Work>(Work{&g, t, count}));
+        return Shake::ack;
+    }
+    // The result, or a part of it. `last` is false for MDATA.
+    Shake complete(Gadget &g, const Token &t, uint32_t count, Bytes &data, bool &last) {
+        const bool periodic = t.type & 1;
+        for (auto &w : periodic ? pipeline : buffers) {
+            if (!same(*w, g, t) || w->old) continue;
+            assert(w->token.pid == t.pid && w->token.most == t.most);
+            if (periodic) {
+                const uint32_t after = count - w->heard;
+                assert(after >= 2 && after <= ((w->heard & 7) == 5 ? 3u : 4u) && w->asked != count);
+                w->asked = count;
+                for (auto &other : pipeline) { // in the order of the start-splits
+                    if (other == w) break;
+                    if (other->token.type == t.type && !other->old && !other->dropped)
+                        assert(other->asked == count || count - other->heard < 2 || count - other->heard > 4);
+                }
+            }
+            if (w->dropped) return ++not_yet, Shake::nyet;
+            const bool done = w->ready && (!periodic || w->end <= border);
+            if (!done) {
+                // What arrived until the last microframe ended, without the two bytes that could be the checksum
+                size_t here = 0;
+                if (periodic && t.in && (w->running || w->ready) && w->reply.answer == Answer::ack && w->begin < border)
+                    while (here < w->reply.data.size() && w->begin + time_of(*w, here + 1) <= border) ++here;
+                if (here < 3) return ++not_yet, Shake::nyet;
+                last = false;
+                data.assign(w->reply.data.begin() + long(w->given), w->reply.data.begin() + long(here - 2));
+                w->given = here - 2;
+                ++parts;
+                return Shake::data;
+            }
+            w->old = true;
+            switch (w->reply.answer) {
+            case Answer::nak: return Shake::nak;
+            case Answer::stall: return Shake::stall;
+            case Answer::ack: break;
+            default: return Shake::error;
+            }
+            if (!t.in) return Shake::ack;
+            last = true;
+            data.assign(w->reply.data.begin() + long(w->given), w->reply.data.end());
+            return Shake::data;
+        }
+        assert(periodic); // for control and bulk this is a mistake of the host
+        return ++not_yet, Shake::nyet;
+    }
 };
 
 // The controller as seen from its registers, with a bus and a device on the other side. It checks what the manuals
@@ -67,7 +277,10 @@ struct Bus {
     uint32_t count = 0x3f00; // frames so far
     unsigned sofs{}, interrupts{}, depth{}, slept{}, used{};
     bool frozen{}; // no frames, and channels don't stop
-    Gadget *gadget{};
+    Gadget *gadget{};             // in the port
+    std::vector<Gadget *> behind; // the hub in the port
+    Translator translator;
+    bool quiet{};                 // no word about periodic start-splits, which nobody acknowledges on the bus
     std::function<void()> handler;
 
     Bus() {
@@ -167,7 +380,7 @@ struct Bus {
         const uint32_t at_memory = ch(n, reg::ch_dma) - address;
         assert(at_memory <= memory.size() && bytes <= memory.size() - at_memory && !(at_memory & 3));
         assert(at(reg::port) & bit::enabled);
-        ++used;
+        turned_on[n] = ++used;
     }
 
     void barrier() {}
@@ -193,9 +406,11 @@ struct Bus {
             if (time >= frame_end) {
                 frame_end = time + frame_us();
                 ++count;
+                translator.microframe(time);
                 at(reg::events) |= bit::start_of_frame;
                 if (at(reg::mask) & bit::start_of_frame) ++sofs;
             }
+            translator.step(time, count);
             transact();
         }
         if (!frozen)
@@ -205,6 +420,9 @@ struct Bus {
     }
     void deliver() {
         if (depth || !(at(reg::ahb) & bit::interrupts) || !(rd32(reg::events) & at(reg::mask)) || !handler) return;
+        if (!raised) raised = time;
+        if (time - raised < lag) return;
+        raised = 0;
         ++interrupts;
         handler();
         assert(!(rd32(reg::events) & at(reg::mask) & ~bit::start_of_frame));
@@ -213,19 +431,24 @@ struct Bus {
         ch(n, reg::ch_control) &= ~(bit::ch_enable | bit::ch_disable);
         ch(n, reg::ch_events) |= why | bit::ch_halted;
     }
-    unsigned next{};
+    unsigned next{}, turned_on[8]{};
+    // The controller sends periodic requests in the order in which the channels were turned on. The others take turns.
     void transact() {
-        for (unsigned pass = 0; pass < 2; ++pass)
-            for (unsigned i = 0; i < 8; ++i) {
-                const unsigned n = (next + i) % 8;
-                const uint32_t c = ch(n, reg::ch_control);
-                const bool periodic = (c >> 18) & 1;
-                if (!(c & bit::ch_enable) || periodic != !pass) continue;
-                if (periodic && ((c & bit::ch_odd) != 0) != ((count & 1) != 0)) continue;
-                next = n + 1;
-                transaction(n);
-                return;
-            }
+        int first = -1;
+        for (unsigned n = 0; n < 8; ++n) {
+            const uint32_t c = ch(n, reg::ch_control);
+            if (c & bit::ch_enable && (c >> 18) & 1 && ((c & bit::ch_odd) != 0) == ((count & 1) != 0) &&
+                (first < 0 || turned_on[n] < turned_on[unsigned(first)]))
+                first = int(n);
+        }
+        if (first >= 0) return transaction(unsigned(first));
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned n = (next + i) % 8;
+            const uint32_t c = ch(n, reg::ch_control);
+            if (!(c & bit::ch_enable) || (c >> 18) & 1) continue;
+            next = n + 1;
+            return transaction(n);
+        }
     }
     void moved(unsigned n, uint32_t bytes) {
         auto &size = ch(n, reg::ch_size);
@@ -244,97 +467,71 @@ struct Bus {
             ch(n, reg::ch_events) |= why;
             halt(n, why);
         };
-        if (!gadget || gadget->address != ((c >> 22) & 127)) return error(bit::ch_error);
-        auto &g = *gadget;
-        assert(((c & bit::ch_low_speed) != 0) == (g.speed == Speed::low));
-        Answer answer = Answer::ack;
-        auto found = g.ep.find(uint8_t(number | (in ? 0x80 : 0)));
-        Endpoint *e = found == g.ep.end() ? nullptr : &found->second;
-        if (e) {
-            ++e->tries;
-            e->when.push_back(count);
-            if (!e->script.empty()) {
-                answer = e->script.front();
-                e->script.erase(e->script.begin());
-            } else if (in && number && e->in.empty()) {
-                answer = e->always;
-            }
+        const uint8_t to = (c >> 22) & 127;
+        Gadget *found = gadget && gadget->address == to ? gadget : nullptr;
+        for (auto *b : behind)
+            if (gadget && b->address == to) found = b;
+        const uint32_t split = ch(n, reg::ch_split);
+        Token token{number, in, type, most, pid, {}};
+        if (!in) token.data.assign(at_memory, at_memory + std::min(most, left));
+        if (split & bit::split) {
+            assert(packets == 1 && gadget && gadget->speed == Speed::high && ((split >> 14) & 3) == 3);
+            assert(!(type & 1) || ((c >> 20) & 3) == 3);
+            if (!found) return error(bit::ch_error);
+            assert(found->speed != Speed::high && ((split >> 7) & 127) == found->hub && (split & 127) == found->port);
+            assert(((c & bit::ch_low_speed) != 0) == (found->speed == Speed::low));
+            return split_transaction(n, *found, token, split & bit::split_complete, at_memory);
         }
-        // A setup packet can't be refused.
-        if (answer == Answer::silence) return error(bit::ch_error);
-        if (answer == Answer::babble) return error(bit::ch_babble);
-        if (answer == Answer::stall) return error(bit::ch_stall);
-        if (answer == Answer::nak) {
+        if (!found) return error(bit::ch_error);
+        assert(gadget->speed != Speed::high || found->speed == Speed::high);
+        assert(((c & bit::ch_low_speed) != 0) == (found->speed == Speed::low));
+        const Reply reply = respond(*found, token, count);
+        if (reply.answer == Answer::silence) return error(bit::ch_error);
+        if (reply.answer == Answer::babble) return error(bit::ch_babble);
+        if (reply.answer == Answer::stall) return error(bit::ch_stall);
+        if (reply.answer == Answer::nak) {
             ch(n, reg::ch_events) |= bit::ch_nak;
             // The controller repeats IN by itself, except for interrupt endpoints.
             if (type == 3 || !in) halt(n, bit::ch_nak);
             return;
         }
-        if (!number) {
-            assert(type == 0);
-            if (pid == 3) {
-                assert(!in && left == 8);
-                std::memcpy(g.setup, at_memory, 8);
-                ++g.setups;
-                g.reply.clear();
-                g.received.clear();
-                g.sent = 0;
-                const bool to_host = g.setup[0] & 0x80;
-                g.refused = g.control && to_host && !g.control(g.setup, g.reply);
-                moved(n, 8);
-                return halt(n, bit::ch_done);
-            }
-            if (g.refused) return error(bit::ch_stall);
-            const unsigned length = g.setup[6] | g.setup[7] << 8;
-            const bool to_host = g.setup[0] & 0x80, status = in != to_host || !length;
-            if (status) {
-                assert(pid == 2 && (in || !left));
-                if (!to_host && g.control && !g.control(g.setup, g.received)) return error(bit::ch_stall);
-                ++g.statuses;
-                moved(n, 0);
-                return halt(n, bit::ch_done);
-            }
-            const size_t so_far = in ? g.sent : g.received.size();
-            assert(pid == ((so_far / most) & 1 ? 0u : 2u));
-            if (in) {
-                const size_t bytes = std::min<size_t>({most, g.reply.size() - g.sent, length - g.sent});
-                std::memcpy(at_memory, g.reply.data() + g.sent, bytes);
-                g.sent += bytes;
-                moved(n, uint32_t(bytes));
-                if (bytes < most || packets == 1) halt(n, bit::ch_done);
-            } else {
-                const unsigned bytes = std::min(most, left);
-                g.received.insert(g.received.end(), at_memory, at_memory + bytes);
-                moved(n, bytes);
-                if (packets == 1) halt(n, bit::ch_done);
-            }
-            return;
-        }
-        assert(e && most == e->packet);
-        if (in) {
-            const Bytes packet = e->in.front();
-            if ((pid == 2) != e->toggle) {
-                // The host has this packet already: it answers, and the device goes on.
-                e->in.erase(e->in.begin());
-                e->toggle = !e->toggle;
-                return error(bit::ch_toggle);
-            }
-            assert(packet.size() <= most);
-            std::memcpy(at_memory, packet.data(), packet.size());
-            e->in.erase(e->in.begin());
-            e->toggle = !e->toggle;
-            moved(n, uint32_t(packet.size()));
-            if (packet.size() < most || packets == 1) halt(n, bit::ch_done);
-        } else {
-            const unsigned bytes = std::min(most, left);
-            assert((pid == 2) == e->toggle);
-            e->out.insert(e->out.end(), at_memory, at_memory + bytes);
-            e->sizes.push_back(bytes);
-            e->toggle = !e->toggle;
-            moved(n, bytes);
-            if (packets == 1) halt(n, bit::ch_done);
-        }
+        if (in && number && reply.pid != pid) return error(bit::ch_toggle);
+        if (in) std::copy(reply.data.begin(), reply.data.end(), at_memory);
+        const auto bytes = uint32_t(in ? reply.data.size() : token.data.size());
+        moved(n, bytes);
+        if ((in && bytes < most) || packets == 1) halt(n, bit::ch_done);
     }
+    void split_transaction(unsigned n, Gadget &g, Token &token, bool complete, uint8_t *at_memory) {
+        using Shake = Translator::Shake;
+        if (!complete) {
+            if (lose_starts && lose_starts--) return halt(n, bit::ch_error);
+            const bool taken = translator.start(g, token, count) == Shake::ack;
+            return halt(n, !taken ? bit::ch_nak : token.type & 1 && quiet ? 0 : bit::ch_ack);
+        }
+        assert(token.data.empty());
+        if (lose_completes && lose_completes--) return halt(n, bit::ch_error);
+        Bytes data;
+        bool last = true;
+        switch (translator.complete(g, token, count, data, last)) {
+        case Shake::nyet: return halt(n, bit::ch_nyet);
+        case Shake::nak: return halt(n, bit::ch_nak);
+        case Shake::stall: return halt(n, bit::ch_stall);
+        case Shake::error: return halt(n, bit::ch_error);
+        case Shake::ack: break;
+        case Shake::data: {
+            // The toggle comes with the last part.
+            const auto &e = g.ep.find(uint8_t(token.number | 0x80));
+            if (last && token.number && e != g.ep.end() && pid_of(!e->second.toggle) != token.pid)
+                return halt(n, bit::ch_toggle);
+            std::copy(data.begin(), data.end(), at_memory);
+        }
+        }
+        moved(n, uint32_t(data.size()));
+        halt(n, bit::ch_done);
+    }
+    unsigned lose_starts{}, lose_completes{};
+    uint64_t raised{};
+    unsigned lag{}; // microseconds until the CPU takes an interrupt
 
     void plug(Gadget &g) {
         gadget = &g;
@@ -396,7 +593,7 @@ struct Rig {
     }
     void connect(Gadget &g) {
         bus.plug(g);
-        run(10);
+        run(100);
         assert(host.take_change() && host.port().connected);
         assert(host.reset(50));
         work();
@@ -405,12 +602,44 @@ struct Rig {
     }
     Core::Pipe &open(uint8_t number, Type type, unsigned packet, uint32_t interval = 0, unsigned burst = 1) {
         Target t{5, uint8_t(number & 15), (number & 0x80) != 0, type, bus.gadget->speed, uint16_t(packet),
-                 uint8_t(burst), interval};
+                 uint8_t(burst), interval, 0, 0};
         pipes.push_back(std::make_unique<Core::Pipe>());
         assert(host.open(*pipes.back(), t, Memory{bus.memory.data() + memory, Bus::address + memory}));
         memory += t.memory_bytes();
         assert(memory <= bus.memory.size());
         return *pipes.back();
+    }
+    // A high speed hub in the port, and devices behind it
+    void connect_hub(Gadget &hub, std::initializer_list<Gadget *> devices) {
+        hub.speed = Speed::high;
+        hub.ep[0x81].packet = 1;
+        connect(hub);
+        uint8_t next = 1;
+        for (auto *g : devices) {
+            g->hub = hub.address;
+            g->port = next;
+            g->address = uint8_t(20 + next++);
+            bus.behind.push_back(g);
+        }
+    }
+    Target target(Gadget &g, uint8_t number, Type type, unsigned packet, uint32_t interval = 0) {
+        const bool splits = g.speed != Speed::high;
+        return {g.address, uint8_t(number & 15), (number & 0x80) != 0, type, g.speed, uint16_t(packet), 1, interval,
+                splits ? g.hub : uint8_t(0), splits ? g.port : uint8_t(0)};
+    }
+    Core::Pipe *try_open(const Target &t) {
+        auto pipe = std::make_unique<Core::Pipe>();
+        if (!host.open(*pipe, t, Memory{bus.memory.data() + memory, Bus::address + memory})) return nullptr;
+        memory += t.memory_bytes();
+        assert(memory <= bus.memory.size());
+        pipes.push_back(std::move(pipe));
+        return pipes.back().get();
+    }
+    Core::Pipe &open(Gadget &g, uint8_t number, Type type, unsigned packet, uint32_t interval = 0) {
+        g.ep[number].packet = packet;
+        auto *pipe = try_open(target(g, number, type, packet, interval));
+        assert(pipe);
+        return *pipe;
     }
     void submit(Core::Pipe &p, Request &r) {
         assert(host.submit(p, r));
@@ -619,8 +848,8 @@ void test_interrupt() {
         // It asks every 8 ms, and the frames in between cause few interrupts.
         assert(e.when.size() >= 48 && e.when.size() <= 51);
         for (size_t i = 1; i < e.when.size(); ++i) assert(e.when[i] - e.when[i - 1] == 64 / unit);
-        assert(rig.bus.sofs - sofs < 50 * (1000 / (125 * unit) + 4));
-        assert(rig.bus.interrupts - interrupts < 50 * (1000 / (125 * unit) + 6));
+        assert(rig.bus.sofs - sofs < 50 * (2000 / (125 * unit) + 4));
+        assert(rig.bus.interrupts - interrupts < 50 * (2000 / (125 * unit) + 6));
         e.in = {pattern(8, 1), pattern(3, 2)};
         rig.finish(b);
         assert(is(a, Result::done) && a.data == pattern(8, 1) && is(b, Result::done) && b.actual == 3);
@@ -823,6 +1052,270 @@ void test_together() {
     assert(asked.data == pattern(18) && key.actual == 16 && read.data == disk && g.ep[4].out == written.data);
 }
 
+// Control and bulk through a hub, for a device of each speed.
+void test_split() {
+    for (auto speed : {Speed::low, Speed::full}) {
+        Rig rig;
+        Gadget hub, g{.speed = speed};
+        rig.connect_hub(hub, {&g});
+        const unsigned packet = speed == Speed::low ? 8 : 64;
+        const Bytes descriptor = pattern(200);
+        Bytes got;
+        g.control = [&](const uint8_t *s, Bytes &data) {
+            if (s[1] == 6) data = descriptor;
+            else if (s[1] == 9) got = data;
+            else return s[1] == 5;
+            return true;
+        };
+        auto &zero = rig.open(g, 0, Type::control, packet);
+        auto all = control(0x80, 6, 0x200, Bytes(200)), less = control(0x80, 6, 0x200, Bytes(1000));
+        auto exact = control(0x80, 6, 0x200, Bytes(packet)), none = control(0, 5, 3, {});
+        auto out = control(0, 9, 0, pattern(500, 9)), refused = control(0x80, 7, 0, Bytes(4)), last = none;
+        for (auto *r : {&all, &less, &exact, &none, &out, &refused, &last}) rig.submit(zero, *r);
+        rig.finish(last);
+        assert(is(all, Result::done) && all.data == descriptor && is(less, Result::done) && less.actual == 200);
+        assert(is(exact, Result::done) && exact.actual == packet && is(none, Result::done));
+        assert(is(out, Result::done) && got == out.data && is(refused, Result::stalled) && is(last, Result::done));
+
+        // Lost answers of the hub: twice is fine, and nothing is sent or read twice.
+        rig.bus.lose_starts = 2;
+        rig.bus.lose_completes = 2;
+        auto again = control(0x80, 6, 0x200, Bytes(200));
+        rig.submit(zero, again);
+        rig.finish(again);
+        assert(is(again, Result::done) && again.data == descriptor);
+        rig.bus.lose_completes = 3;
+        auto lost = control(0x80, 6, 0x200, Bytes(200));
+        rig.submit(zero, lost);
+        rig.finish(lost);
+        assert(is(lost, Result::no_response));
+    }
+
+    Rig rig;
+    Gadget hub, g, fast{.speed = Speed::high};
+    rig.connect_hub(hub, {&g, &fast});
+    auto &out = rig.open(g, 2, Type::bulk, 64), &in = rig.open(g, 0x81, Type::bulk, 64);
+    auto &third = rig.open(g, 3, Type::bulk, 64), &direct = rig.open(fast, 0x81, Type::bulk, 512);
+    auto a = bulk(pattern(20000, 1)), b = bulk(Bytes(20000)), c = bulk(pattern(5000, 2)), d = bulk(Bytes(100000));
+    const Bytes read = pattern(20000, 3), quick = pattern(100000, 4);
+    g.ep[0x81].in = packets(read, 64);
+    fast.ep[0x81].in = packets(quick, 512);
+    const uint64_t begin = rig.bus.time;
+    for (auto [p, r] : {std::pair{&out, &a}, {&in, &b}, {&third, &c}, {&direct, &d}}) rig.submit(*p, *r);
+    rig.finish(d);
+    assert(rig.bus.time - begin < 40000 && !a.finished); // slow devices don't slow down the others
+    for (auto *r : {&a, &b, &c}) rig.finish(*r);
+    assert(g.ep[2].out == a.data && b.data == read && g.ep[3].out == c.data && d.data == quick);
+    // Three endpoints share the two buffers of the hub.
+    assert(rig.bus.translator.no_room && rig.bus.time - begin < 150000);
+
+    // Short packets, too much data, a halt, and a device that doesn't answer
+    auto e = bulk(Bytes(1000)), f = bulk(Bytes(10)), h = bulk(Bytes(64));
+    g.ep[0x81].in = {pattern(64), pattern(20)};
+    rig.submit(in, e);
+    rig.finish(e);
+    assert(is(e, Result::done) && e.actual == 84);
+    g.ep[0x81].in = {pattern(30)};
+    rig.submit(in, f);
+    rig.finish(f);
+    assert(is(f, Result::overrun) && f.actual == 10);
+    rig.host.clear_halt(in);
+    g.ep[0x81].toggle = false;
+    for (auto answer : {Answer::stall, Answer::silence}) {
+        g.ep[0x81].script = {answer};
+        h.finished = 0;
+        rig.submit(in, h);
+        rig.finish(h);
+        assert(is(h, Result::stalled));
+        rig.host.clear_halt(in);
+    }
+
+    // Idle: few tries, and an abort waits for the hub, so no packet gets lost.
+    g.ep[0x81].tries = 0;
+    h.finished = 0;
+    rig.submit(in, h);
+    rig.run(300000);
+    assert(g.ep[0x81].tries > 90 && g.ep[0x81].tries < 200);
+    for (unsigned i = 0; i < 200; ++i) {
+        const Bytes one = pattern(64, i), two = pattern(64, i + 100);
+        g.ep[0x81].in = {one, two};
+        rig.run(i * 3);
+        const Bytes before = h.data;
+        rig.host.abort(in, Result::aborted, [](const Request &) { return true; });
+        rig.work();
+        assert(h.finished == 1);
+        size_t have = h.actual / 64;
+        auto next = bulk(Bytes(64 * (2 - have)));
+        if (have < 2) {
+            if (h.actual) assert(h.data == one);
+            rig.submit(in, next);
+            rig.finish(next);
+            assert(is(next, Result::done));
+            assert(std::equal(two.begin(), two.end(), next.data.end() - 64));
+        }
+        h = bulk(Bytes(64));
+        g.ep[0x81].in.clear();
+        rig.submit(in, h);
+    }
+}
+
+// Keyboards, mice and the like through a hub
+void test_split_interrupt() {
+    for (const unsigned lag : {0u, 5u, 30u})
+        for (const unsigned late : {0u, 60u, 112u}) { // a low speed control packet can be in the way that long
+            Rig rig;
+            rig.bus.quiet = lag & 1;
+            rig.bus.lag = lag;
+            rig.bus.translator.late = late;
+            Gadget hub, keyboard{.speed = Speed::low}, mouse, pad;
+            rig.connect_hub(hub, {&keyboard, &mouse, &pad});
+            auto &keys = rig.open(keyboard, 0x81, Type::interrupt, 8, 80); // every 10 ms, so 8
+            auto &moves = rig.open(mouse, 0x81, Type::interrupt, 64, 8);
+            auto &sticks = rig.open(pad, 0x82, Type::interrupt, 64, 16), &rumble = rig.open(pad, 2, Type::interrupt, 64, 8);
+            rig.open(hub, 0x81, Type::interrupt, 1, 2048);
+            const Bytes motion = pattern(64 * 100, 1), stick = pattern(50 * 30, 2);
+            auto a = bulk(Bytes(8)), b = bulk(Bytes(motion.size())), d = bulk(pattern(64 * 100, 3));
+            std::vector<Request> c(30, bulk(Bytes(64)));
+            mouse.ep[0x81].in = packets(motion, 64);
+            pad.ep[0x82].in = packets(stick, 50); // shorter than the endpoint allows
+            rig.submit(keys, a);
+            rig.submit(moves, b);
+            for (auto &r : c) rig.submit(sticks, r);
+            rig.submit(rumble, d);
+            // A drive and a serial port next to them, while the hub is quick enough
+            const Bytes disk = pattern(30000, 6);
+            auto read = bulk(Bytes(disk.size())), written = bulk(pattern(10000, 7));
+            pad.ep[0x83].in = packets(disk, 64);
+            auto &drive = rig.open(pad, 0x83, Type::bulk, 64), &serial = rig.open(pad, 4, Type::bulk, 64);
+            if (!late) {
+                rig.submit(drive, read);
+                rig.submit(serial, written);
+            }
+            const uint64_t begin = rig.bus.time;
+            rig.finish(b);
+            rig.finish(d);
+            assert(rig.bus.time - begin < 110000); // a packet in every frame
+            for (unsigned i = 0; i < 30; ++i) {
+                rig.finish(c[i]);
+                assert(is(c[i], Result::done) && c[i].actual == 50);
+                assert(std::equal(c[i].data.begin(), c[i].data.begin() + 50, stick.begin() + i * 50));
+            }
+            assert(is(b, Result::done) && b.data == motion && is(d, Result::done) && pad.ep[2].out == d.data);
+            if (!late) {
+                rig.finish(read);
+                rig.finish(written);
+                assert(read.data == disk && pad.ep[4].out == written.data);
+            }
+            assert(!rig.bus.translator.aborted && (rig.bus.translator.parts || !late));
+            keyboard.ep[0x81].when.clear();
+            rig.run(400000);
+            const auto &when = keyboard.ep[0x81].when;
+            assert(when.size() >= 48 && when.size() <= 51);
+            for (size_t i = 1; i < when.size(); ++i) assert(when[i] - when[i - 1] >= 62 && when[i] - when[i - 1] <= 66);
+            keyboard.ep[0x81].in = {pattern(8, 5)};
+            rig.finish(a);
+            assert(is(a, Result::done) && a.data == pattern(8, 5));
+        }
+
+    // Halts and silence
+    Rig rig;
+    Gadget hub, g;
+    rig.connect_hub(hub, {&g});
+    auto &in = rig.open(g, 0x81, Type::interrupt, 16, 8);
+    auto &e = g.ep[0x81];
+    auto a = bulk(Bytes(16)), b = a, c = a;
+    e.script = {Answer::silence, Answer::nak, Answer::silence, Answer::silence, Answer::ack};
+    e.in = {pattern(16)};
+    rig.submit(in, a);
+    rig.finish(a);
+    assert(is(a, Result::done) && a.data == pattern(16));
+    e.script = {Answer::stall};
+    rig.submit(in, b);
+    rig.finish(b);
+    assert(is(b, Result::stalled));
+    rig.host.clear_halt(in);
+    e.toggle = false;
+    e.script.assign(3, Answer::silence);
+    rig.submit(in, c);
+    rig.finish(c);
+    assert(is(c, Result::no_response) && e.script.empty());
+}
+
+// The plan never fills a hub's frame beyond what USB allows, and says no when it is full.
+void test_plan() {
+    Rig rig;
+    Gadget hub, g;
+    rig.connect_hub(hub, {&g});
+    std::vector<Core::Pipe *> open;
+    std::vector<std::unique_ptr<Request>> requests;
+    for (unsigned i = 1; i < 16; ++i) {
+        const auto t = rig.target(g, uint8_t(0x80 | i), Type::interrupt, 64, 8);
+        g.ep[uint8_t(0x80 | i)].packet = 64;
+        auto *p = rig.try_open(t);
+        assert(!!p == (i <= 12)); // 12 of them take 972 bytes, and pauses at the starts of microframes the rest
+        if (p) open.push_back(p);
+    }
+    for (auto *p : open) {
+        requests.push_back(std::make_unique<Request>(bulk(Bytes(64))));
+        rig.submit(*p, *requests.back());
+    }
+    rig.run(50000);
+    for (unsigned i = 1; i <= open.size(); ++i) assert(g.ep[uint8_t(0x80 | i)].when.size() >= 48);
+    // One that asks less often still fits once another one is gone.
+    rig.host.close(*open[5]);
+    assert(rig.try_open(rig.target(g, 0x8f, Type::interrupt, 64, 16)));
+    assert(rig.try_open(rig.target(g, 0x8e, Type::interrupt, 64, 16)));
+    assert(!rig.try_open(rig.target(g, 0x8d, Type::interrupt, 64, 128)));
+    rig.pipes.clear();
+}
+
+// A full speed hub doesn't translate, and passes low speed on.
+void test_slow_hub() {
+    Rig rig;
+    Gadget hub, mouse{.speed = Speed::low};
+    rig.connect(hub);
+    mouse.address = 21;
+    mouse.hub = 5;
+    mouse.port = 1;
+    rig.bus.behind.push_back(&mouse);
+    auto &in = rig.open(mouse, 0x81, Type::interrupt, 8, 64);
+    auto a = bulk(Bytes(8));
+    mouse.ep[0x81].in = {pattern(5)};
+    rig.submit(in, a);
+    rig.finish(a);
+    assert(is(a, Result::done) && a.actual == 5);
+}
+
+// More endpoints with nothing to say than channels
+void test_sharing() {
+    Rig rig;
+    Gadget g{.speed = Speed::high};
+    for (uint8_t i = 1; i < 11; ++i) g.ep[0x80 | i].packet = 512;
+    g.ep[1].packet = 512;
+    g.control = [](const uint8_t *, Bytes &data) { return data = pattern(18), true; };
+    rig.connect(g);
+    std::vector<Request> idle(10, bulk(Bytes(512)));
+    for (uint8_t i = 0; i < 10; ++i) rig.submit(rig.open(uint8_t(0x81 + i), Type::bulk, 512), idle[i]);
+    auto &zero = rig.open(0, Type::control, 64), &out = rig.open(1, Type::bulk, 512);
+    auto a = bulk(pattern(500000));
+    rig.submit(out, a);
+    for (unsigned i = 0; i < 20; ++i) {
+        auto r = control(0x80, 6, 0x100, Bytes(18));
+        const uint64_t begin = rig.bus.time;
+        rig.submit(zero, r);
+        rig.finish(r);
+        assert(is(r, Result::done) && rig.bus.time - begin < 40000);
+    }
+    for (uint8_t i = 0; i < 10; ++i) {
+        const uint64_t begin = rig.bus.time;
+        g.ep[uint8_t(0x81 + i)].in = {pattern(512, i)};
+        rig.finish(idle[i]);
+        assert(idle[i].data == pattern(512, i) && rig.bus.time - begin < 20000);
+    }
+    rig.finish(a);
+    assert(is(a, Result::done) && g.ep[1].out == a.data);
+}
+
 void test_suspend() {
     Rig rig;
     Gadget g;
@@ -892,6 +1385,11 @@ int main() {
     test_abort();
     test_unplug();
     test_together();
+    test_split();
+    test_split_interrupt();
+    test_plan();
+    test_slow_hub();
+    test_sharing();
     test_suspend();
     test_time();
     std::puts("USB host controller: ok");

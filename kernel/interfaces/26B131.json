@@ -51,6 +51,7 @@
       "count": 391,
       "constant": "kVtableSlotsAppleUSB20HostController",
       "methods": {
+        "kSlotUsbHc20SetRoute": [386, "__ZN24AppleUSB20HostController28setupSplitTransactionRoutingEtjtj"],
         "kSlotUsbHc20CreateAddressPipe": [388, "___cxa_pure_virtual"],
         "kSlotUsbHc20AddressInUse": [390, "___cxa_pure_virtual"]
       }
