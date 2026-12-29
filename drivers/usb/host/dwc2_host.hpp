@@ -45,7 +45,8 @@ namespace bit {
 using namespace dwc2::bit;
 constexpr uint32_t otg_protocols = 3u << 8;                                                 // usb: SRP and HNP
 constexpr uint32_t start_of_frame = 1u << 3, port_event = 1u << 24, channel_event = 1u << 25,
-                   disconnected = 1u << 29;                                                 // events
+                   disconnected = 1u << 29,
+                   woken = 1u << 31;                                                  // events
 constexpr uint32_t connected = 1u << 0, connect_change = 1u << 1, enabled = 1u << 2, enable_change = 1u << 3,
                    overcurrent_change = 1u << 5, resume = 1u << 6, suspended = 1u << 7, port_reset = 1u << 8,
                    power = 1u << 12;                                                        // port
@@ -213,8 +214,10 @@ public:
         if (!running) return false;
         const uint32_t events = io.rd32(reg::events) & io.rd32(reg::mask);
         if (!events) return false;
-        if (events & (bit::start_of_frame | bit::disconnected))
-            io.wr32(reg::events, events & (bit::start_of_frame | bit::disconnected));
+        const uint32_t cleared = events & (bit::start_of_frame | bit::disconnected | bit::woken);
+        if (cleared) io.wr32(reg::events, cleared);
+        // A suspended device wants to go on. The controller answers it at once, until resume() ends that.
+        if (events & bit::woken) wake_up = attention = true;
         if (events & bit::port_event) port_event();
         if (events & bit::disconnected) lost_device();
         if (events & bit::channel_event) {
@@ -367,6 +370,17 @@ public:
         connection_change = false;
         return change;
     }
+    // Whether the suspended device asked to go on, and true once each time for take_wake.
+    bool waking() noexcept {
+        Guard guard(io);
+        return wake_up;
+    }
+    bool take_wake() noexcept {
+        Guard guard(io);
+        const bool result = wake_up;
+        wake_up = false;
+        return result;
+    }
 
     // Resets the device and finds its speed. The device answers at address 0 afterwards.
     bool reset(uint32_t milliseconds) noexcept {
@@ -402,6 +416,7 @@ public:
         if (!up) return;
         keep_time();
         frames_run = false;
+        wake_up = false;
         change_port(0, bit::suspended);
     }
     bool resume() noexcept {
@@ -473,6 +488,7 @@ private:
     Channel channel[most_channels]{};
     uint32_t mask{};
     bool running{}, up{}, frames_run{}, connection_change{}, device_lost{}, babbled{}, stuck{}, attention{};
+    bool wake_up{};
     Speed speed{};
     uint64_t frame{}, frame_time{}, bias{};
     uint64_t sleep_until{}, announced{}; // microseconds, for pipes that aren't due for a while
@@ -533,7 +549,8 @@ private:
         io.wr32(reg::channel_mask, (1u << hw.channels) - 1);
         io.wr32(reg::otg_events, ~0u);
         io.wr32(reg::events, ~0u);
-        mask = bit::port_event | bit::channel_event | bit::disconnected;
+        mask = bit::port_event | bit::channel_event | bit::disconnected | bit::woken;
+        wake_up = false;
         io.wr32(reg::mask, mask);
         change_port(0, bit::power);
         running = true;

@@ -595,6 +595,12 @@ struct Bus {
         gadget = &g;
         if (at(reg::port) & bit::power) at(reg::port) |= bit::connected | bit::connect_change;
     }
+    // USB 2.0, 7.1.7.7, and RM0090, HPRT
+    void remote_wake() {
+        assert(gadget && at(reg::port) & bit::suspended);
+        at(reg::port) = (at(reg::port) & ~bit::suspended) | bit::resume;
+        at(reg::events) |= bit::woken;
+    }
     void unplug() {
         gadget = nullptr;
         auto &r = at(reg::port);
@@ -1591,7 +1597,30 @@ void test_suspend() {
     assert(!rig.host.port().suspended && rig.host.microframes() >= before);
     e.in = {pattern(8)};
     rig.finish(a);
-    assert(is(a, Result::done));
+    assert(is(a, Result::done) && !rig.host.take_wake());
+
+    // The device asks to go on.
+    auto b = bulk(Bytes(8), 100);
+    rig.submit(in, b);
+    rig.host.pause(in, true);
+    rig.host.suspend();
+    rig.run(2000);
+    e.in = {pattern(8, 1)};
+    rig.bus.remote_wake();
+    rig.run(3000);
+    assert(rig.host.waking() && rig.host.take_wake() && !rig.host.waking());
+    assert(rig.bus.at(reg::port) & bit::resume && !b.finished);
+    assert(rig.host.resume() && !(rig.bus.at(reg::port) & bit::resume));
+    rig.host.pause(in, false);
+    rig.work();
+    rig.finish(b);
+    assert(is(b, Result::done) && b.data == pattern(8, 1));
+
+    // It can also leave.
+    rig.host.suspend();
+    rig.bus.unplug();
+    rig.run(100);
+    assert(rig.host.take_change() && !rig.host.take_wake() && !rig.host.resume());
 }
 
 void test_time() {

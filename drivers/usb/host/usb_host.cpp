@@ -84,6 +84,7 @@ void kpi_AppleUSBHostPort_registerService(AppleUSBHostPort *, IOOptionBits);
 IOReturn kpi_AppleUSBHostPort_signalInterrupt(AppleUSBHostPort *, uint32_t);
 void kpi_AppleUSBHostPort_setDeferredInterrupt(AppleUSBHostPort *, bool);
 IOReturn kpi_AppleUSBHostPort_setPowerFloor(AppleUSBHostPort *, unsigned long);
+IOReturn kpi_AppleUSBHostPort_remoteWake(AppleUSBHostPort *);
 IOReturn kpi_AppleUSBHostPort_reset(AppleUSBHostPort *, uint32_t reason);
 void kpi_AppleUSBHostPort_disconnect(AppleUSBHostPort *, uint32_t reason);
 void kpi_AppleUSBHostPort_interruptOccurred(AppleUSBHostPort *, IOInterruptEventSource *, int);
@@ -292,11 +293,29 @@ void work() noexcept {
     const uint32_t milliseconds = core().work();
     if (milliseconds) kpi_IOTimerEventSource_setTimeoutMS(g.timer, milliseconds);
     else kpi_IOTimerEventSource_cancelTimeout(g.timer);
-    if (g.port && core().changed()) kpi_AppleUSBHostPort_signalInterrupt(g.port, 0);
+    if (g.port && (core().changed() || core().waking())) kpi_AppleUSBHostPort_signalInterrupt(g.port, 0);
 }
 // macOS turns the interrupt off until the thread ran if this returns true. The bus can't wait that long.
+// Sleep. macOS suspends the devices and leaves the controller on, and one that wants to go on ends the sleep, as does
+// plugging one in. The other USB ports stay in use while the Pi sleeps (usb_sleep.hpp). That wouldn't work here: this
+// controller interrupts each time a keyboard has nothing to say.
+bool falling_asleep;
+IOReturn system_power(void *, void *, uint32_t type, IOService *, void *, unsigned long) noexcept {
+    const bool sleeps = type == power::will_sleep;
+    if (!sleeps && type != power::will_not_sleep && type != power::will_wake) return kIOReturnSuccess;
+    if (sleeps) apple_usb::ends_next_sleep(0, false);
+    __atomic_store_n(&falling_asleep, sleeps, __ATOMIC_RELEASE);
+    if (type == power::will_wake && apple_usb::ended_sleep(port::interrupt))
+        klog("[pectin:usb-c] a device ended the sleep\n");
+    return kIOReturnSuccess;
+}
+
 bool interrupt_filter(OSObject *, IOFilterInterruptEventSource *source) noexcept {
-    if (core().interrupt()) kpi_IOFilterInterruptEventSource_signalInterrupt(source);
+    if (!core().interrupt()) return false;
+    // macOS takes this interrupt, but no longer stops for it.
+    if (__atomic_load_n(&falling_asleep, __ATOMIC_ACQUIRE) && core().waking())
+        apple_usb::ends_next_sleep(port::interrupt, true);
+    kpi_IOFilterInterruptEventSource_signalInterrupt(source);
     return false;
 }
 void interrupt_action(OSObject *, IOFilterInterruptEventSource *, int) noexcept { work(); }
@@ -669,6 +688,7 @@ void port_interrupt(AppleUSBHostPort *self, IOInterruptEventSource *source, int 
             }
         }
     }
+    if (core().take_wake() && field<void *>(self, kDevice)) kpi_AppleUSBHostPort_remoteWake(self);
     kpi_AppleUSBHostPort_setPowerFloor(self, 0);
     kpi_AppleUSBHostPort_interruptOccurred(self, source, count);
 }
@@ -773,6 +793,9 @@ const char *bring_up() noexcept {
         kpi_IOWorkLoop_addEventSource(g.loop, reinterpret_cast<IOEventSource *>(g.timer)) || !route_interrupt())
         return "could not route its interrupt";
     kpi_IOInterruptEventSource_enable(g.source);
+    if (!kpi_registerPrioritySleepWakeInterest(system_power, nullptr, nullptr) ||
+        !apple_usb::ends_sleep(port::interrupt))
+        klog("[pectin:usb-c] devices can't end the sleep\n");
     kpi_AppleUSBHostController_registerService(g.controller, 0);
     klog("[pectin:usb-c] DWC2 %08x as a host with %u channels\n", hardware.id, hardware.channels);
     return nullptr;

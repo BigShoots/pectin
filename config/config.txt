@@ -68,4 +68,5 @@ pciex1_reset=0
 
 # USB-C port | Network connection to a computer. See docs/usb-c.md.
 # Also needs dwc2 and g_ether after modules-load= in cmdline.txt. Comment this out to use the port for power only.
+# For USB devices, use dr_mode=host. The Pi then needs power another way.
 dtoverlay=dwc2,dr_mode=peripheral

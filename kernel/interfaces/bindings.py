@@ -407,6 +407,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_AppleUSBHostPort_signalInterrupt", "__ZN16AppleUSBHostPort15signalInterruptEj"),
     ("kpi_AppleUSBHostPort_setDeferredInterrupt", "__ZN16AppleUSBHostPort20setDeferredInterruptEb"),
     ("kpi_AppleUSBHostPort_setPowerFloor", "__ZN16AppleUSBHostPort13setPowerFloorEm"),
+    ("kpi_AppleUSBHostPort_remoteWake", "__ZN16AppleUSBHostPort10remoteWakeEv"),
     ("kpi_AppleUSBHostPort_reset", "__ZN16AppleUSBHostPort5resetENS_37AppleUSBHostPortTerminateDeviceReasonE"),
     ("kpi_AppleUSBHostPort_interruptOccurred", "__ZN16AppleUSBHostPort17interruptOccurredEP22IOInterruptEventSourcei"),
     ("kpi_AppleUSBHostPort_acquireAddressLock", "__ZN16AppleUSBHostPort18acquireAddressLockEv"),

@@ -52,7 +52,7 @@ While no one is signed in, `audiomxd` and `configd` keep more than one core busy
 - **Sleep and USB traffic.** A streaming camera or a USB network adapter probably wakes the Pi at once, and so does letting go of a key held while it falls asleep.
 - **microSD.** [Command queueing](runtime.md#microsd-command-queueing) works with a 128 GB SanDisk Extreme A2 card and `dtparam=sd_cqe=2`. Removing a queueing card, a power cut and starting macOS from one are untested.
 - **NVRAM.** On a Pi 5 with a USB SSD, [settings survive a restart](runtime.md#nvram), and macOS also starts without the file. A power cut during a save, other boards and starting from NVMe or microSD are untested.
-- **USB-C.** The [network connection](usb-c.md) from a Pi 500+ to a Mac works. Windows and Linux are untested.
+- **USB-C.** The [network connection](usb-c.md) from a Pi 500+ to a Mac works. Windows and Linux are untested. The mode for [USB devices](usb-c.md#usb-devices) is in testing.
 - **40-pin header.** GPIO, PWM, clock outputs, I²C and SPI work, so you can connect your own LEDs, buttons, sensors and displays. A module needs a program that speaks its protocol, see the [guide](header.md#gpio-ic-and-spi). Currently in testing with connected devices: UART0, reading data over SPI, and the I²C and SPI buses on other pins.
 - **Geekbench.** The Geekbench Browser drops results from prototype hardware, so Pectin reports a production device. The boot argument `pectin_devfused=1` keeps the original production status.
 
