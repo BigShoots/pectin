@@ -48,6 +48,7 @@ While no one is signed in, `audiomxd` and `configd` keep more than one core busy
 - **Ethernet.** Gigabit on all three boards.
 - **USB.** On the Pi 5, a keyboard, a mouse and a second drive work next to a USB startup disk.
 - **Sleep.** On the Pi 500+, sleep works, and the built-in keyboard, a USB mouse and the power button wake it. It also works on a Pi 5 with a USB startup disk, woken through a wireless USB receiver. The power button of the Pi 5, sleep on the other boards and connecting or unplugging USB devices during sleep are untested. A sleeping Pi can't be reached over the network. To keep it awake, turn on **System Settings → Energy → Prevent automatic sleeping when the display is off**.
+- **Display sleep.** The HDMI signal stops while the display is off, so the monitor can go into standby. HDMI audio stops with it. Tested on a Pi 5 with one 4K monitor at 60 Hz.
 - **Sleep and USB traffic.** A streaming camera or a USB network adapter probably wakes the Pi at once, and so does letting go of a key held while it falls asleep.
 - **microSD.** [Command queueing](runtime.md#microsd-command-queueing) works with a 128 GB SanDisk Extreme A2 card and `dtparam=sd_cqe=2`. Removing a queueing card, a power cut and starting macOS from one are untested.
 - **NVRAM.** On a Pi 5 with a USB SSD, [settings survive a restart](runtime.md#nvram), and macOS also starts without the file. A power cut during a save, other boards and starting from NVMe or microSD are untested.
