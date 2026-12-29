@@ -14,10 +14,15 @@
 // complete-split. For control and bulk endpoints the hub keeps the result until it's asked. For the periodic ones it
 // has a pipeline that moves on with every microframe, so all their splits follow a plan.
 //
-// Io:      rd32, wr32, barrier, delay (microseconds), sleep (milliseconds), now (microseconds), lock, unlock.
-//          The lock keeps the interrupt out.
-// Request: next, length, actual, timeout (milliseconds, 0 for none), in (control only), setup[8] (control only)
-// Client:  load and store copy a request's data, finish ends it.
+// Isochronous endpoints have a time for every transaction instead of answers and repeats. Their data for the device is
+// read just before it's sent, since sound programs write it at the last moment.
+//
+// Io:      rd32, wr32, barrier, delay (microseconds), sleep (milliseconds), now (microseconds), stamp (any clock, for
+//          the client), copy, lock, unlock. The lock keeps the interrupt out.
+// Request: next, length, actual, timeout (milliseconds, 0 for none), in (control only), setup[8] (control only).
+//          For isochronous endpoints length and actual count transactions, and start is a microframe.
+// Client:  load and store copy a request's data, finish ends it. For isochronous endpoints, transaction says where the
+//          data of one is, transacted takes its result, and load is called with interrupts off.
 namespace pectin::usb::host {
 
 using dwc2::Memory;
@@ -25,7 +30,7 @@ using dwc2::Type;
 
 enum class Speed : uint8_t { high, full, low }; // as in the port register
 
-enum class Result : uint8_t { done, stalled, no_response, overrun, bus_error, aborted, timeout };
+enum class Result : uint8_t { done, stalled, no_response, overrun, bus_error, aborted, timeout, late };
 
 namespace reg {
 using namespace dwc2::reg;
@@ -49,7 +54,8 @@ constexpr uint32_t ch_in = 1u << 15, ch_low_speed = 1u << 17, ch_odd = 1u << 29,
 constexpr uint32_t ch_done = 1u << 0, ch_halted = 1u << 1, ch_bus_error = 1u << 2, ch_stall = 1u << 3,
                    ch_nak = 1u << 4, ch_ack = 1u << 5, ch_nyet = 1u << 6, ch_error = 1u << 7, ch_babble = 1u << 8,
                    ch_overrun = 1u << 9, ch_toggle = 1u << 10;                              // ch_events
-constexpr uint32_t split = 1u << 31, split_complete = 1u << 16, split_all = 3u << 14;       // ch_split
+constexpr uint32_t split = 1u << 31, split_complete = 1u << 16, split_begin = 2u << 14, split_middle = 0,
+                   split_end = 1u << 14, split_all = split_begin | split_end;               // ch_split
 } // namespace bit
 
 // How the controller was built.
@@ -96,7 +102,11 @@ struct Target {
     uint8_t hub, hub_port;
 
     constexpr bool periodic() const noexcept { return type == Type::interrupt || type == Type::isochronous; }
-    constexpr uint32_t slots() const noexcept { return type == Type::control ? 4 : 2; }
+    // Isochronous endpoints get enough for 6 ms, in case the thread is late.
+    constexpr uint32_t slots() const noexcept {
+        if (type == Type::isochronous) return interval < 8 ? 48 / interval : 8;
+        return type == Type::control ? 4 : 2;
+    }
     // How much one slot holds, always whole packets.
     constexpr uint32_t capacity() const noexcept {
         if (periodic()) return uint32_t(packet) * burst;
@@ -105,9 +115,8 @@ struct Target {
     }
     constexpr uint32_t stride() const noexcept { return (capacity() + 63) & ~63u; }
     // A periodic packet can arrive in pieces, and the controller writes to multiples of 4 only.
-    static constexpr uint32_t piece_bytes = 192;
     constexpr uint32_t memory_bytes() const noexcept {
-        return slots() * stride() + (hub && periodic() && in ? piece_bytes : 0);
+        return (slots() + (hub && periodic() && in ? 2 : 0)) * stride();
     }
     constexpr bool valid() const noexcept {
         return packet && packet <= 1024 && number < 16 && address < 128 && burst >= 1 && burst <= 3 &&
@@ -125,8 +134,19 @@ class Host {
         Stage stage;
         bool in, last, skipped;
         Result result;
+        // Isochronous only
+        uint32_t index;       // of the transaction
+        uint64_t when, stamp; // its microframe, and when it ended
+        bool complete;
     };
-    static constexpr unsigned most_slots = 4, most_channels = 16;
+    // An isochronous transaction on its way. The next one can start before the hub has handed out all of this one.
+    struct Flight {
+        uint32_t slot, bytes; // so far
+        uint64_t due, begun;
+        bool active, busy;    // on a channel
+        bool started, some;   // the hub has the transaction, and gave a part of it
+    };
+    static constexpr unsigned most_slots = 48, most_channels = 16, flights = 2;
     static constexpr int8_t none = -1;
 
 public:
@@ -153,6 +173,11 @@ public:
         // Its place in the frames on the hub's slower side: every `period` frames from `offset` on, `start` bytes
         // into the frame.
         uint32_t period, offset, start, cost;
+
+        // Isochronous only. The slots from run to taken are on their way.
+        uint32_t taken;
+        Flight flight[flights];
+        uint64_t next_frame; // after the last request
 
         // The thread's
         Request *first, *last;
@@ -206,37 +231,18 @@ public:
     // On the thread: ends what is finished and prepares what comes next. Returns how many milliseconds it can take
     // until the next call, 0 for as long as nothing happens.
     uint32_t work() noexcept {
-        bool gone;
-        {
-            Guard guard(io);
-            gone = device_lost;
-            device_lost = false;
-        }
-        const uint64_t now = io.now();
-        uint64_t wake = ~uint64_t{0};
-        for (Pipe *p = pipes, *next; p; p = next) {
-            next = p->next;
-            drain(*p);
-            if (gone) end_all(*p, Result::no_response);
-            else if (p->first && p->deadline && !p->paused && now >= p->deadline) end_first(*p, Result::timeout);
-            fill(*p);
-            if (p->first && p->deadline && !p->paused && p->deadline < wake) wake = p->deadline;
-        }
-        Guard guard(io);
-        schedule();
-        if (sleep_until && sleep_until < wake) wake = sleep_until;
-        announced = sleep_until;
-        attention = false;
-        if (wake == ~uint64_t{0}) return 0;
-        const uint64_t left = wake > now ? (wake - now + 999) / 1000 : 1;
-        return left > 60000 ? 60000 : static_cast<uint32_t>(left);
+        uint32_t milliseconds = 1;
+        // Late transactions can end while the next ones are being prepared.
+        for (unsigned round = 0; round < 8; ++round)
+            if (!work_once(milliseconds)) return milliseconds;
+        return 1;
     }
 
     // Pipes, on the thread
 
     // False if the hub's frames are full.
     bool open(Pipe &p, const Target &target, Memory memory) noexcept {
-        if (!target.valid() || target.type == Type::isochronous) return false;
+        if (!target.valid()) return false;
         p = {};
         p.target = target;
         p.memory = memory;
@@ -274,16 +280,21 @@ public:
     // Queues a request. False if there is no device.
     bool submit(Pipe &p, Request &request) noexcept {
         if (!up) return false;
-        request.next = nullptr;
-        request.actual = 0;
-        (p.first ? p.last->next : p.first) = &request;
-        p.last = &request;
-        if (!p.loading) begin(p, &request);
-        if (p.first == &request) set_deadline(p);
-        fill(p);
-        Guard guard(io);
-        schedule();
+        queue(p, request);
         return true;
+    }
+    // The same for an isochronous endpoint. The first transaction goes into the given frame, or for 0 into the next one
+    // that is free.
+    Result submit(Pipe &p, Request &request, uint64_t first) noexcept {
+        if (!up) return Result::no_response;
+        const uint64_t soon = microframes() / 8 + (first ? 1 : 2);
+        const uint64_t earliest = p.next_frame > soon ? p.next_frame : soon;
+        if (first && first < earliest) return Result::late;
+        if (!first) first = earliest;
+        request.start = first * 8;
+        p.next_frame = first + (request.length * p.target.interval + 7) / 8;
+        queue(p, request);
+        return Result::done;
     }
 
     // Ends the requests that match, wherever they are, and goes on with the others.
@@ -308,6 +319,7 @@ public:
         for (Request *request = p.first; request; request = request->next) p.last = request;
         rewind(p);
         if (p.first != before) set_deadline(p);
+        if (!p.first) p.next_frame = 0;
         fill(p);
         release(p);
         finish_all(ends, result);
@@ -412,10 +424,20 @@ public:
         return up;
     }
 
-    // Microframes since the start. They go on without a device.
-    uint64_t microframes() noexcept {
+    // Microframes since the start. They go on without a device. `since` gets the microseconds from the beginning of
+    // this one until now.
+    uint64_t microframes(uint32_t *since = nullptr) noexcept {
         Guard guard(io);
-        return bias + frames() * per_frame();
+        uint64_t number = frames();
+        uint32_t passed = 0;
+        if (frames_run) {
+            // The upper half counts down to the next frame, with the PHY's 60 MHz. Both halves belong together.
+            const uint32_t value = io.rd32(reg::frame), clocks = 7500 * per_frame(), left = value >> 16;
+            number += (value - static_cast<uint32_t>(number)) & frame_bits;
+            passed = left < clocks ? (clocks - left) / 60 : 0;
+        }
+        if (since) *since = passed % 125;
+        return bias + number * per_frame() + passed / 125;
     }
 
 private:
@@ -423,8 +445,11 @@ private:
         Pipe *pipe;
         uint32_t bytes, packets; // as programmed
         uint32_t data;           // what a split moves
+        uint8_t flight;          // isochronous only
         bool stopping, stuck;
-        uint64_t since; // frame
+        bool second;             // a complete-split
+        uint64_t since;          // frame
+        uint64_t due, begun;     // periodic splits only
     };
     struct Guard {
         Io &io;
@@ -435,7 +460,7 @@ private:
     };
 
     static constexpr uint32_t frame_bits = 0x3fff, size_bits = 0x7ffff;
-    static constexpr uint32_t data0 = 0, data1 = 2, setup_packet = 3; // the PID field of ch_size
+    static constexpr uint32_t data0 = 0, data2 = 1, data1 = 2, more_data = 3, setup_packet = 3; // the PID field of ch_size
     static constexpr unsigned most_errors = 3; // USB 2.0, 8.6.4 and 10.2.6
     // Control and bulk leave two channels for the endpoints that are due at a certain time.
     static constexpr unsigned kept_channels = 2;
@@ -605,23 +630,31 @@ private:
             Guard guard(io);
             p.stopped = true;
             // A split ends by itself, and a hub that has a transaction still gets to hand out its result.
-            if (p.channel != none && !split(p)) stop_channel(static_cast<unsigned>(p.channel));
+            for (unsigned n = 0; n < hw.channels; ++n)
+                if (channel[n].pipe == &p && !split(p)) stop_channel(n);
         }
         for (unsigned waited = 0; waited < 3000; waited += 10) {
             {
                 Guard guard(io);
-                if (p.channel == none && !(p.started && up)) return;
+                if (!under_way(p)) return;
             }
             io.delay(10);
         }
         // Without a device there are no frames, and the channel can stay on. The next reset takes it back.
         Guard guard(io);
         p.started = false;
-        if (p.channel == none) return;
-        auto &c = channel[p.channel];
-        c.pipe = nullptr;
-        c.stuck = stuck = true;
         p.channel = none;
+        for (auto &f : p.flight) f = {};
+        for (unsigned n = 0; n < hw.channels; ++n)
+            if (channel[n].pipe == &p) {
+                channel[n].pipe = nullptr;
+                channel[n].stuck = stuck = true;
+            }
+    }
+    bool under_way(const Pipe &p) const noexcept {
+        bool result = p.channel != none || (p.started && up);
+        for (const auto &f : p.flight) result |= f.busy || (f.active && up);
+        return result;
     }
     void release(Pipe &p) noexcept {
         Guard guard(io);
@@ -650,7 +683,8 @@ private:
         p->channel = none;
         io.barrier();
         const uint32_t size = io.rd32(base + reg::ch_size);
-        if (split(*p)) split_progress(*p, was, cause, size);
+        if (p->target.type == Type::isochronous) flight_progress(*p, was, cause, size);
+        else if (split(*p)) split_progress(*p, was, cause, size);
         else progress(*p, was, cause, size);
     }
 
@@ -711,7 +745,8 @@ private:
         p.cost = t.speed == Speed::low ? (t.packet + overhead) * 8 + 8 : t.packet + overhead;
         p.cost += 4;
         // More often than asked is fine, and powers of two keep the plan short.
-        for (p.period = 1; p.period < 128 && p.period * 16 <= t.interval;) p.period *= 2;
+        // Isochronous ones start in any frame that macOS picks, so they reserve them all.
+        for (p.period = 1; t.type == Type::interrupt && p.period < 128 && p.period * 16 <= t.interval;) p.period *= 2;
 
         uint32_t best = ~0u;
         for (uint32_t offset = 0; offset < p.period && offset < 32; ++offset) {
@@ -780,7 +815,7 @@ private:
             const uint32_t bytes = c.bytes - (size & size_bits);
             if (p.pieces && bytes <= p.target.packet - p.pieces) {
                 const auto piece = pieces(p);
-                for (uint32_t i = 0; i < bytes; ++i) s.memory.bytes[p.pieces + i] = piece.bytes[i];
+                io.copy(s.memory.bytes + p.pieces, piece.bytes, bytes);
             }
             const bool second = p.pieces;
             p.pieces += bytes;
@@ -836,10 +871,13 @@ private:
         return p.memory.at(p.target.slots() * p.target.stride());
     }
     // Whether an older transaction of the same hub is still being asked for in this microframe.
-    bool overtakes(const Pipe &p, uint64_t now) const noexcept {
-        for (const Pipe *q = pipes; q != &p; q = q->next)
-            if (planned(*q) && q->target.hub == p.target.hub && q->started && q->channel != none && q->due <= now)
+    bool overtakes(const Pipe &p, uint64_t begun, uint64_t now) const noexcept {
+        for (unsigned n = 0; n < hw.channels; ++n) {
+            const auto &c = channel[n];
+            if (c.pipe && c.pipe != &p && c.second && planned(*c.pipe) && c.pipe->target.hub == p.target.hub &&
+                c.due <= now && (c.begun < begun || (c.begun == begun && c.pipe->start < p.start)))
                 return true;
+        }
         return false;
     }
     // Sets when a planned pipe is due next.
@@ -851,6 +889,157 @@ private:
             p.started = false;
         }
         if (!p.started && p.due <= now) p.due = next_start(p, now + 1);
+    }
+
+    // Isochronous transactions
+
+    uint64_t frame_of(uint64_t microframe) const noexcept { return (microframe - bias) / per_frame(); }
+    // The last microframe with a complete-split (USB 2.0, 11.18.4, 3c), counted from the start-split.
+    static uint32_t last_piece(const Pipe &p) noexcept {
+        const uint32_t first = p.start / microframe_bytes, last = (p.start + p.cost - 1) / microframe_bytes + 1;
+        const uint32_t end = last < 6 ? last + 2 : first ? 8 : 7;
+        return end + 1 - first;
+    }
+    void land(Pipe &p, Flight &f, Result result) noexcept {
+        auto &s = p.slot[f.slot % p.target.slots()];
+        s.result = result;
+        s.actual = f.bytes < s.length ? f.bytes : s.length;
+        if (f.bytes > s.length) s.result = Result::overrun;
+        if (result != Result::done && s.in) s.actual = 0;
+        f = {};
+        complete(p, s);
+    }
+    void complete(Pipe &p, Slot &s) noexcept {
+        s.stamp = io.stamp();
+        s.complete = true;
+        while (p.run != p.taken && p.slot[p.run % p.target.slots()].complete) ++p.run;
+        // The thread is quick enough for half of the slots at a time.
+        if (s.last || p.run - p.drained >= p.target.slots() / 2) attention = true;
+    }
+    // Starts what is due in the next microframe. First the transactions that a hub has already.
+    void fly(Pipe &p, uint64_t now, bool started, bool &every_frame, uint64_t &later, uint32_t soon) noexcept {
+        for (auto &f : p.flight) {
+            if (!f.active || f.busy || f.started != started) continue;
+            every_frame = true;
+            if (f.due <= now) {
+                // Held up. What comes after a complete-split is still there, a piece for the device is not.
+                f.due = now + 1;
+                if (!f.started) {
+                    land(p, f, Result::late);
+                    continue;
+                }
+            }
+            if (f.started && f.due > f.begun + last_piece(p)) {
+                land(p, f, f.some ? Result::done : Result::late);
+                continue;
+            }
+            if (f.due == now + 1 && !(f.started && overtakes(p, f.begun, now))) send_flight(p, f);
+        }
+        if (started) return;
+        while (p.taken != p.filled && !p.stopped && !p.paused) {
+            auto &s = p.slot[p.taken % p.target.slots()];
+            const uint64_t due = frame_of(s.when) + (split(p) ? p.start / microframe_bytes : 0) - (split(p) ? 1 : 0);
+            if (due > now + 1) {
+                if (due <= now + soon) every_frame = true;
+                else if (due < later) later = due;
+                return;
+            }
+            Flight *free = nullptr;
+            for (auto &f : p.flight)
+                if (!f.active) free = &f;
+            if (due == now + 1 && !free) {
+                every_frame = true;
+                return;
+            }
+            ++p.taken;
+            if (due <= now) {
+                s.result = Result::late;
+                complete(p, s);
+                continue;
+            }
+            *free = {};
+            free->slot = p.taken - 1;
+            free->due = free->begun = due;
+            free->active = true;
+            if (!s.in) client.load(*s.request, s.offset, s.memory.bytes, s.length);
+            send_flight(p, *free);
+            every_frame = true;
+        }
+    }
+    void send_flight(Pipe &p, Flight &f) noexcept {
+        const auto &t = p.target;
+        const auto &s = p.slot[f.slot % t.slots()];
+        Packet x{};
+        x.in = s.in;
+        x.due = f.due;
+        x.begun = f.begun;
+        x.second = f.started;
+        x.address = s.memory.address + (s.in ? 0 : f.bytes);
+        if (split(p)) {
+            const uint32_t left = s.length - f.bytes;
+            const bool first = !f.bytes, last = left <= microframe_bytes;
+            x.data = last ? left : microframe_bytes;
+            x.bytes = s.in ? t.packet : x.data;
+            x.packets = 1;
+            x.multi = 3;
+            x.split = s.in || (first && last) ? bit::split_all
+                      : first                 ? bit::split_begin
+                      : last                  ? bit::split_end
+                                              : bit::split_middle;
+            if (s.in && f.bytes) x.address = pieces(p).at(static_cast<uint32_t>(&f - p.flight) * t.stride()).address;
+        } else {
+            // USB 2.0, 5.9.2: the first packet says how many there are. A device can send fewer than it may.
+            x.packets = s.in ? t.burst : s.length ? (s.length + t.packet - 1) / t.packet : 1;
+            x.bytes = s.in ? x.packets * t.packet : s.length;
+            x.data = x.bytes;
+            x.multi = x.packets;
+            x.pid = x.packets == 1 ? data0 : !s.in ? more_data : x.packets == 2 ? data1 : data2;
+        }
+        const int n = send(p, x, 0);
+        if (n == none) return; // tried again when a channel is free, or too late
+        channel[n].flight = static_cast<uint8_t>(&f - p.flight);
+        f.busy = true;
+    }
+    void flight_progress(Pipe &p, const Channel &c, uint32_t cause, uint32_t size) noexcept {
+        auto &f = p.flight[c.flight];
+        auto &s = p.slot[f.slot % p.target.slots()];
+        f.busy = false;
+        if (cause & bit::ch_bus_error) return land(p, f, Result::bus_error);
+        if (cause & bit::ch_babble) return land(p, f, Result::overrun);
+        if (cause & (bit::ch_error | bit::ch_stall | bit::ch_toggle)) return land(p, f, Result::no_response);
+        const uint32_t arrived = c.bytes - (size & size_bits);
+        if (!split(p)) {
+            if (cause & bit::ch_overrun || !(cause & (bit::ch_done | bit::ch_ack))) return land(p, f, Result::late);
+            f.bytes = s.in ? arrived : s.length;
+            return land(p, f, Result::done);
+        }
+        if (!f.started) {
+            if (cause & bit::ch_overrun) return land(p, f, Result::late);
+            if (!s.in) {
+                f.bytes += c.data;
+                ++f.due;
+                if (f.bytes >= s.length) land(p, f, Result::done);
+                return;
+            }
+            const uint64_t now = frames();
+            f.started = true;
+            f.begun = now - ((now - f.due) & 1);
+            f.due = f.begun + 2;
+            return;
+        }
+        ++f.due;
+        if (cause & bit::ch_done) {
+            if (f.bytes + arrived > p.target.packet) return land(p, f, Result::overrun);
+            if (f.bytes) {
+                const auto piece = pieces(p).at(c.flight * p.target.stride());
+                io.copy(s.memory.bytes + f.bytes, piece.bytes, arrived);
+            }
+            f.bytes += arrived;
+            f.some = true;
+            if (f.bytes == p.target.packet) land(p, f, Result::done);
+        } else if (cause & bit::ch_nyet && f.some) {
+            land(p, f, Result::done); // the hub has nothing more
+        }
     }
 
     void next_turn(Pipe &p) noexcept {
@@ -906,6 +1095,10 @@ private:
             for (unsigned pass = 0; pass < 2; ++pass)
                 for (Pipe *p = pipes; p; p = p->next) {
                     const bool started = !pass;
+                    if (p->target.type == Type::isochronous) {
+                        fly(*p, now, started, every_frame, later, soon);
+                        continue;
+                    }
                     if (!p->target.periodic() || p->started != started || !waiting(*p)) continue;
                     if (split(*p)) {
                         follow_plan(*p, now);
@@ -913,7 +1106,7 @@ private:
                             every_frame = true;
                             continue;
                         }
-                        if (started && overtakes(*p, now)) continue; // the other one's interrupt comes soon
+                        if (started && overtakes(*p, p->begun, now)) continue; // the other one's interrupt comes soon
                     }
                     if (p->due <= now + 1) {
                         p->due = now + 1;
@@ -963,48 +1156,104 @@ private:
         return next;
     }
 
+    struct Packet {
+        uint32_t address, bytes, packets, pid, multi, split, data;
+        uint64_t due, begun;
+        bool in, second;
+    };
     // Starts the pipe's current slot, or what is left of it, if more than `kept` channels are free.
     bool begin_transfer(Pipe &p, unsigned kept) noexcept {
+        const auto &t = p.target;
+        const auto &s = p.slot[p.run % t.slots()];
+        const bool splits = split(p);
+        const uint32_t all = s.length - s.actual;
+        Packet x{};
+        x.in = s.in;
+        x.second = splits && p.started;
+        x.due = p.due;
+        x.begun = p.begun;
+        x.data = splits && all > t.packet ? t.packet : all;
+        x.packets = x.data ? (x.data + t.packet - 1) / t.packet : 1;
+        // A complete-split asks for the result only, so it has no data for the device.
+        x.bytes = s.in ? x.packets * t.packet : x.second ? 0 : x.data;
+        x.pid = s.stage == Stage::setup ? setup_packet : s.stage == Stage::status || p.toggle ? data1 : data0;
+        // With splits this is how often the controller tries again after an error (RM0090, HCCHAR).
+        x.multi = !t.periodic() ? 1 : splits ? 3 : x.packets;
+        x.split = bit::split_all;
+        x.address = x.second && p.pieces ? pieces(p).address : s.memory.address + s.actual;
+        const int n = send(p, x, kept);
+        p.channel = static_cast<int8_t>(n);
+        return n != none;
+    }
+    int send(Pipe &p, const Packet &x, unsigned kept) noexcept {
         unsigned free = 0, n = 0;
         for (unsigned i = hw.channels; i-- > 0;)
             if (!channel[i].pipe && !channel[i].stuck) {
                 ++free;
                 n = i;
             }
-        if (free <= kept) return false;
+        if (free <= kept) return none;
 
         const auto &t = p.target;
-        const auto &s = p.slot[p.run % t.slots()];
-        const bool splits = split(p), second = splits && p.started;
-        const uint32_t all = s.length - s.actual, left = splits && all > t.packet ? t.packet : all;
-        const uint32_t packets = left ? (left + t.packet - 1) / t.packet : 1;
-        // A complete-split asks for the result only, so it has no data for the device.
-        const uint32_t bytes = s.in ? packets * t.packet : second ? 0 : left;
-        const uint32_t pid = s.stage == Stage::setup ? setup_packet : s.stage == Stage::status || p.toggle ? data1
-                                                                                                         : data0;
-        const uint32_t address = second && p.pieces ? pieces(p).address : s.memory.address + s.actual;
-        // With splits this is how often the controller tries again after an error (RM0090, HCCHAR).
-        const uint32_t multi = !t.periodic() ? 1 : splits ? 3 : packets;
-        channel[n] = {&p, bytes, packets, left, false, false, frames()};
-        p.channel = static_cast<int8_t>(n);
+        channel[n] = {&p, x.bytes, x.packets, x.data, 0, false, false, x.second, frames(), x.due, x.begun};
         const uint32_t base = reg::channel(n);
         io.wr32(base + reg::ch_events, ~0u);
         io.wr32(base + reg::ch_mask, bit::ch_halted | bit::ch_bus_error);
-        io.wr32(base + reg::ch_split, !splits ? 0 : bit::split | (second ? bit::split_complete : 0) | bit::split_all |
-                                                      uint32_t(t.hub) << 7 | t.hub_port);
-        io.wr32(base + reg::ch_size, pid << 29 | packets << 19 | bytes);
-        io.wr32(base + reg::ch_dma, address);
+        io.wr32(base + reg::ch_split, !split(p) ? 0 : bit::split | x.split | (x.second ? bit::split_complete : 0) |
+                                                          uint32_t(t.hub) << 7 | t.hub_port);
+        io.wr32(base + reg::ch_size, x.pid << 29 | x.packets << 19 | x.bytes);
+        io.wr32(base + reg::ch_dma, x.address);
         io.barrier();
         io.wr32(base + reg::ch_control,
-                bit::ch_enable | (t.periodic() && p.due & 1 ? bit::ch_odd : 0) | uint32_t(t.address) << 22 |
-                    multi << 20 | static_cast<uint32_t>(t.type) << 18 |
-                    (t.speed == Speed::low ? bit::ch_low_speed : 0) | (s.in ? bit::ch_in : 0) |
+                bit::ch_enable | (t.periodic() && x.due & 1 ? bit::ch_odd : 0) | uint32_t(t.address) << 22 |
+                    x.multi << 20 | static_cast<uint32_t>(t.type) << 18 |
+                    (t.speed == Speed::low ? bit::ch_low_speed : 0) | (x.in ? bit::ch_in : 0) |
                     uint32_t(t.number) << 11 | t.packet);
-        return true;
+        return static_cast<int>(n);
     }
 
     // Requests, on the thread
 
+    // True if there is more to do at once.
+    bool work_once(uint32_t &milliseconds) noexcept {
+        bool gone;
+        {
+            Guard guard(io);
+            gone = device_lost;
+            device_lost = false;
+        }
+        const uint64_t now = io.now();
+        uint64_t wake = ~uint64_t{0};
+        for (Pipe *p = pipes, *next; p; p = next) {
+            next = p->next;
+            drain(*p);
+            if (gone) end_all(*p, Result::no_response);
+            else if (p->first && p->deadline && !p->paused && now >= p->deadline) end_first(*p, Result::timeout);
+            fill(*p);
+            if (p->first && p->deadline && !p->paused && p->deadline < wake) wake = p->deadline;
+        }
+        Guard guard(io);
+        attention = false;
+        schedule();
+        const bool more = attention;
+        attention = false;
+        announced = sleep_until;
+        if (sleep_until && sleep_until < wake) wake = sleep_until;
+        const uint64_t left = wake == ~uint64_t{0} ? 0 : wake > now ? (wake - now + 999) / 1000 : 1;
+        milliseconds = left > 60000 ? 60000 : static_cast<uint32_t>(left);
+        return more;
+    }
+    void queue(Pipe &p, Request &request) noexcept {
+        request.next = nullptr;
+        request.actual = 0;
+        (p.first ? p.last->next : p.first) = &request;
+        p.last = &request;
+        if (!p.loading) begin(p, &request);
+        if (p.first == &request) set_deadline(p);
+        fill(p);
+        Guard guard(io);
+        schedule();
+    }
     void begin(Pipe &p, Request *request) noexcept {
         p.loading = request;
         p.loaded = 0;
@@ -1016,6 +1265,7 @@ private:
 
     // Cuts requests into slots as long as there are free ones. A control endpoint works on one request at a time.
     void fill(Pipe &p) noexcept {
+        if (p.target.type == Type::isochronous) return fill_transactions(p);
         const bool control = p.target.type == Type::control;
         while (p.loading && p.filled - p.drained < p.target.slots() && !(control && p.loading != p.first)) {
             Request &request = *p.loading;
@@ -1053,8 +1303,46 @@ private:
         }
     }
 
+    void fill_transactions(Pipe &p) noexcept {
+        while (p.loading && p.filled - p.drained < p.target.slots()) {
+            Request &request = *p.loading;
+            auto &s = p.slot[p.filled % p.target.slots()];
+            const auto data = client.transaction(request, p.loaded);
+            const uint32_t most = p.target.capacity();
+            s = {.request = &request, .memory = s.memory, .offset = data.offset,
+                 .length = data.length < most ? data.length : most, .actual = 0, .stage = Stage::data,
+                 .in = p.target.in, .last = p.loaded + 1 == request.length, .skipped = false, .result = Result::done,
+                 .index = p.loaded, .when = request.start + uint64_t(p.loaded) * p.target.interval, .stamp = 0,
+                 .complete = false};
+            ++p.loaded;
+            if (s.last) begin(p, request.next);
+            Guard guard(io);
+            ++p.filled;
+        }
+    }
+    void drain_transactions(Pipe &p) noexcept {
+        for (;;) {
+            {
+                Guard guard(io);
+                if (p.drained == p.run) return;
+            }
+            const auto &s = p.slot[p.drained % p.target.slots()];
+            Request &request = *s.request;
+            if (s.in && s.actual) client.store(request, s.offset, s.memory.bytes, s.actual);
+            client.transacted(request, s.index, s.result, s.actual, s.stamp);
+            ++request.actual;
+            const bool last = s.last;
+            ++p.drained;
+            if (!last) continue;
+            p.first = request.next;
+            if (!p.first) p.last = nullptr;
+            client.finish(request, Result::done);
+        }
+    }
+
     // Copies what arrived and ends the requests that are complete.
     void drain(Pipe &p) noexcept {
+        if (p.target.type == Type::isochronous) return drain_transactions(p);
         for (;;) {
             {
                 Guard guard(io);
@@ -1125,13 +1413,14 @@ private:
     // Empties the slots of a stopped pipe. What the current one did still counts, and the first request that stays
     // goes on from there.
     void rewind(Pipe &p) noexcept {
-        if (p.run != p.filled) {
+        const bool timed = p.target.type == Type::isochronous;
+        if (p.run != p.filled && !timed) {
             auto &s = p.slot[p.run % p.target.slots()];
             if (s.request && s.stage == Stage::data && s.actual) keep(s);
         }
         {
             Guard guard(io);
-            p.filled = p.run = p.drained = 0;
+            p.filled = p.run = p.drained = p.taken = 0;
             p.ended = nullptr;
             p.errors = p.naks = 0;
             p.started = p.rest = false;
@@ -1139,7 +1428,7 @@ private:
         begin(p, p.first);
         if (!p.first) return;
         if (p.target.type == Type::control) p.first->actual = 0;
-        else p.loaded = p.first->actual;
+        else p.loaded = static_cast<uint32_t>(p.first->actual);
     }
 };
 } // namespace pectin::usb::host

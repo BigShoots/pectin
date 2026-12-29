@@ -63,6 +63,7 @@
     "__ZTV17AppleUSBIORequest": {
       "count": 85,
       "methods": {
+        "kSlotUsbReqUpdate": [43, "__ZN17AppleUSBIORequest6updateEv"],
         "kSlotUsbReqComplete": [45, "__ZN17AppleUSBIORequest8completeEv"],
         "kSlotUsbReqCancel": [46, "__ZN17AppleUSBIORequest6cancelEv"],
         "kSlotUsbReqGetBuffer": [48, "__ZNK17AppleUSBIORequest9getBufferEv"],
@@ -70,6 +71,9 @@
         "kSlotUsbReqGetIOLength": [50, "__ZNK17AppleUSBIORequest11getIOLengthEv"],
         "kSlotUsbReqGetClient": [51, "__ZNK17AppleUSBIORequest9getClientEv"],
         "kSlotUsbReqGetRequest": [52, "__ZNK17AppleUSBIORequest10getRequestEv"],
+        "kSlotUsbReqGetStartFrame": [53, "__ZNK17AppleUSBIORequest13getStartFrameEv"],
+        "kSlotUsbReqGetTransactions": [54, "__ZNK17AppleUSBIORequest18getTransactionListEv"],
+        "kSlotUsbReqGetNumTransactions": [55, "__ZNK17AppleUSBIORequest18getNumTransactionsEv"],
         "kSlotUsbReqSetStatus": [56, "__ZN17AppleUSBIORequest9setStatusEi"],
         "kSlotUsbReqSetBytesTransferred": [57, "__ZN17AppleUSBIORequest19setBytesTransferredEj"],
         "kSlotUsbReqSetTimeStamp": [58, "__ZN17AppleUSBIORequest12setTimeStampEy"],

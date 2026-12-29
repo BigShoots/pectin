@@ -39,6 +39,14 @@ struct PipeDescriptors {
     const uint8_t *endpoint;
 };
 static_assert(offsetof(PipeDescriptors, endpoint) == 8);
+// IOUSBHostIsochronousTransaction
+struct __attribute__((packed)) Transaction {
+    IOReturn status;
+    uint32_t requested, offset, completed;
+    uint64_t time;
+    uint32_t options;
+};
+static_assert(sizeof(Transaction) == 28);
 
 extern "C" {
 uint32_t kpi_OSMetaClass_getClassSize(const OSMetaClass *);
@@ -55,6 +63,7 @@ IOReturn kpi_IOTimerEventSource_setTimeoutMS(IOTimerEventSource *, uint32_t);
 void kpi_IOTimerEventSource_cancelTimeout(IOTimerEventSource *);
 bool kpi_ml_set_interrupts_enabled(bool);
 uint64_t kpi_mach_absolute_time();
+void *kpi_memcpy(void *, const void *, size_t);
 uint32_t kpi_OSBitAndAtomic(uint32_t, volatile uint32_t *);
 
 extern const uint64_t kpi_vtable_AppleUSB20HostController[], kpi_vtable_AppleUSBHostPort[];
@@ -111,7 +120,7 @@ constexpr uint32_t kStatusFull = 0x100, kStatusLow = 0x200, kStatusHigh = 0x300,
 
 constexpr IOReturn error(uint32_t code) noexcept { return static_cast<IOReturn>(code); }
 constexpr IOReturn kTimeout = error(0xe00002d6), kNoPower = error(0xe00002e3), kOverrun = error(0xe00002e8),
-                   kNotResponding = error(0xe00002ed), kNoBandwidth = error(0xe00002ec), kStalled = error(0xe000404f);
+                   kTooLate = error(0xe00002ee), kNotResponding = error(0xe00002ed), kNoBandwidth = error(0xe00002ec), kStalled = error(0xe000404f);
 
 template<class Result, class... Arguments>
 Result call(const void *object, uint32_t slot, Arguments... arguments) noexcept {
@@ -126,6 +135,8 @@ struct Bus : MmioRegion {
     void delay(unsigned us) const noexcept { kpi_IODelay(us); }
     void sleep(unsigned ms) const noexcept { kpi_IOSleep(ms); }
     uint64_t now() const noexcept { return now_usec(); }
+    uint64_t stamp() const noexcept { return kpi_mach_absolute_time(); }
+    void copy(uint8_t *to, const uint8_t *from, uint32_t length) const noexcept { kpi_memcpy(to, from, length); }
     void lock() noexcept {
         const bool before = kpi_ml_set_interrupts_enabled(false);
         kpi_IOSimpleLockLock(guard);
@@ -146,9 +157,21 @@ struct Request {
     uint8_t setup[8];
     AppleUSBHostRequest *apple;
     IOMemoryDescriptor *memory;
+    // Isochronous only. The interrupt can't use the memory descriptor, so the buffer is mapped.
+    uint64_t start;
+    Transaction *transactions;
+    IOMemoryMap *map;
+    uint8_t *bytes;
+    uint64_t size;
+    uint32_t moved;
 };
 
 struct Client {
+    struct Data {
+        uint32_t offset, length;
+    };
+    Data transaction(const Request &, uint32_t index) noexcept;
+    void transacted(Request &, uint32_t index, Result, uint32_t actual, uint64_t time) noexcept;
     void load(Request &, uint32_t offset, uint8_t *to, uint32_t length) noexcept;
     void store(Request &, uint32_t offset, const uint8_t *from, uint32_t length) noexcept;
     void finish(Request &, Result) noexcept;
@@ -201,24 +224,63 @@ struct Gate {
 
 // Requests. Their buffers can be of any memory descriptor class, hence the virtual prepare and complete.
 
+// A sound buffer can be a ring, so a transaction may go on at its start.
+template<class Copy>
+void around(const Request &r, uint32_t offset, uint32_t length, Copy copy) noexcept {
+    const uint64_t at = offset % r.size, first = r.size - at < length ? r.size - at : length;
+    copy(r.bytes + at, 0, first);
+    if (first < length) copy(r.bytes, first, length - first);
+}
 void Client::load(Request &r, uint32_t offset, uint8_t *to, uint32_t length) noexcept {
-    if (length) kpi_IOMemoryDescriptor_readBytes(r.memory, offset, to, length);
+    if (!length) return;
+    if (r.transactions) around(r, offset, length, [&](auto *p, auto at, auto n) { kpi_memcpy(to + at, p, n); });
+    else kpi_IOMemoryDescriptor_readBytes(r.memory, offset, to, length);
 }
 void Client::store(Request &r, uint32_t offset, const uint8_t *from, uint32_t length) noexcept {
-    kpi_IOMemoryDescriptor_writeBytes(r.memory, offset, from, length);
+    if (r.transactions) around(r, offset, length, [&](auto *p, auto at, auto n) { kpi_memcpy(p, from + at, n); });
+    else kpi_IOMemoryDescriptor_writeBytes(r.memory, offset, from, length);
+}
+IOReturn status_of(Result result) noexcept {
+    switch (result) {
+    case Result::done: return kIOReturnSuccess;
+    case Result::stalled: return kStalled;
+    case Result::no_response: return kNotResponding;
+    case Result::overrun: return kOverrun;
+    case Result::timeout: return kTimeout;
+    case Result::late: return kTooLate;
+    case Result::aborted: return g.abort_status;
+    case Result::bus_error: break;
+    }
+    return kIOReturnError;
+}
+Client::Data Client::transaction(const Request &r, uint32_t index) noexcept {
+    const auto &t = r.transactions[index];
+    return {t.offset, t.requested};
+}
+// macOS keeps a second list for clients of its older interface. update copies one transaction there, and has to be
+// called once for each of them.
+void Client::transacted(Request &r, uint32_t index, Result result, uint32_t actual, uint64_t time) noexcept {
+    auto &t = r.transactions[index];
+    t.completed = actual;
+    t.time = time;
+    t.status = status_of(result);
+    r.moved += actual;
+    call<IOReturn>(r.apple, kpi::kSlotUsbReqUpdate);
+}
+void release_memory(Request &r) noexcept {
+    if (r.map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(r.map));
+    if (r.memory) call<IOReturn>(r.memory, kpi::kSlotMdComplete, uint32_t(0));
+    r.map = nullptr;
+    r.memory = nullptr;
 }
 void Client::finish(Request &r, Result result) noexcept {
-    if (r.memory) call<IOReturn>(r.memory, kpi::kSlotMdComplete, uint32_t(0));
-    const IOReturn status = result == Result::done          ? kIOReturnSuccess
-                            : result == Result::stalled     ? kStalled
-                            : result == Result::no_response ? kNotResponding
-                            : result == Result::overrun     ? kOverrun
-                            : result == Result::timeout     ? kTimeout
-                            : result == Result::aborted     ? g.abort_status
-                                                            : kIOReturnError;
+    if (r.transactions)
+        while (r.actual < r.length)
+            transacted(r, static_cast<uint32_t>(r.actual++), result, 0, kpi_mach_absolute_time());
+    release_memory(r);
     auto *apple = r.apple;
-    call<void>(apple, kpi::kSlotUsbReqSetStatus, status);
-    call<void>(apple, kpi::kSlotUsbReqSetBytesTransferred, static_cast<uint32_t>(r.actual));
+    call<void>(apple, kpi::kSlotUsbReqSetStatus, status_of(result));
+    call<void>(apple, kpi::kSlotUsbReqSetBytesTransferred, r.transactions ? r.moved : static_cast<uint32_t>(r.actual));
     call<void>(apple, kpi::kSlotUsbReqSetTimeStamp, kpi_mach_absolute_time());
     r.next = g.spare;
     g.spare = &r;
@@ -261,11 +323,12 @@ Target target(const uint8_t *endpoint, uint32_t speed, uint16_t address) noexcep
     }
     if (!t.periodic()) return t;
     const uint32_t every = endpoint[6] ? endpoint[6] : 1;
+    const uint32_t power = 1u << ((every > 16 ? 16 : every) - 1);
     if (t.speed == Speed::high) {
         t.burst = static_cast<uint8_t>(((size >> 11) & 3) + 1);
-        t.interval = 1u << ((every > 16 ? 16 : every) - 1);
+        t.interval = power;
     } else {
-        t.interval = every * 8;
+        t.interval = (t.type == dwc2::Type::isochronous ? power : every) * 8;
     }
     return t;
 }
@@ -288,7 +351,6 @@ IOReturn open_pipe(const PipeArguments &a, uint32_t speed, uint16_t address, IOU
     if (p) {
         new (p) Pipe{};
         if (!where.valid()) why = kIOReturnBadArgument;
-        else if (where.type == dwc2::Type::isochronous) why = kIOReturnUnsupported;
         else if (p->memory.alloc(where.memory_bytes(), 4096, 0xffffffff)) {
             if (core().open(p->core, where, {p->memory.as<uint8_t>(), static_cast<uint32_t>(p->memory.phys)})) {
                 p->apple = result = apple;
@@ -340,7 +402,10 @@ IOReturn adjust_pipe(void *, IOUSBHostPipe *apple, PipeDescriptors &descriptors)
     const auto &now = p->core.where();
     const uint32_t speed = now.speed == Speed::high ? 2 : now.speed == Speed::full ? 1 : 0;
     const auto next = target(descriptors.endpoint, speed, now.address);
-    if (!next.valid() || next.capacity() > now.capacity()) return kIOReturnBadArgument;
+    // The endpoint keeps its memory, and an isochronous one its place in time.
+    if (!next.valid() || next.capacity() > now.capacity() || next.memory_bytes() > now.memory_bytes() ||
+        (now.type == dwc2::Type::isochronous && next.interval != now.interval))
+        return kIOReturnBadArgument;
     core().adjust(p->core, next);
     work();
     return kIOReturnSuccess;
@@ -349,8 +414,11 @@ IOReturn adjust_pipe(void *, IOUSBHostPipe *apple, PipeDescriptors &descriptors)
 IOReturn submit(void *, AppleUSBHostRequest *apple) noexcept {
     auto *p = find(call<IOUSBHostPipe *>(apple, kpi::kSlotUsbReqGetPipe));
     if (!p) return kIOReturnBadArgument;
+    const bool timed = p->core.where().type == dwc2::Type::isochronous;
     auto *memory = call<IOMemoryDescriptor *>(apple, kpi::kSlotUsbReqGetBuffer);
-    uint32_t length = call<uint32_t>(apple, kpi::kSlotUsbReqGetIOLength);
+    uint32_t length = call<uint32_t>(apple, timed ? kpi::kSlotUsbReqGetNumTransactions : kpi::kSlotUsbReqGetIOLength);
+    auto *transactions = timed ? call<Transaction *>(apple, kpi::kSlotUsbReqGetTransactions) : nullptr;
+    if (timed && (!length || !transactions || !memory)) return kIOReturnBadArgument;
     const uint8_t *setup = nullptr;
     if (p->core.where().type == dwc2::Type::control) {
         setup = call<const uint8_t *>(apple, kpi::kSlotUsbReqGetRequest);
@@ -375,14 +443,29 @@ IOReturn submit(void *, AppleUSBHostRequest *apple) noexcept {
         r->in = setup[0] & 0x80;
     }
     IOReturn why = r->memory ? call<IOReturn>(r->memory, kpi::kSlotMdPrepare, uint32_t(0)) : kIOReturnSuccess;
+    if (why) r->memory = nullptr;
+    if (!why && timed) {
+        r->transactions = transactions;
+        constexpr IOOptionBits read_only = 0x1000; // kIOMapReadOnly
+        r->map = kpi_IOMemoryDescriptor_map(memory, p->core.where().in ? 0 : read_only);
+        r->bytes = r->map ? reinterpret_cast<uint8_t *>(kpi_IOMemoryMap_getVirtualAddress(r->map)) : nullptr;
+        r->size = kpi_IOMemoryDescriptor_getLength(memory);
+        if (!r->bytes || !r->size) why = kIOReturnNoMemory;
+        for (uint32_t i = 0; i < length && !why; ++i)
+            if (transactions[i].requested > r->size) why = kIOReturnBadArgument;
+    }
     if (!why) {
-        if (core().submit(p->core, *r)) {
+        const auto first = timed ? call<uint64_t>(apple, kpi::kSlotUsbReqGetStartFrame) : 0;
+        const auto result = timed                           ? core().submit(p->core, *r, first)
+                            : core().submit(p->core, *r) ? Result::done
+                                                            : Result::no_response;
+        if (result == Result::done) {
             work();
             return kIOReturnSuccess;
         }
-        if (r->memory) call<IOReturn>(r->memory, kpi::kSlotMdComplete, uint32_t(0));
-        why = kNotResponding;
+        why = status_of(result);
     }
+    release_memory(*r);
     r->next = g.spare;
     g.spare = r;
     return why;
@@ -446,8 +529,12 @@ void interrupt_occurred(void *, IOInterruptEventSource *, int) noexcept {}
 uint64_t microframes(void *) noexcept { return core().microframes(); }
 uint64_t make_microframe(const void *, uint64_t, uint64_t raw) noexcept { return raw; } // it never wraps
 uint64_t reference_microframe(void *, uint64_t &time) noexcept {
-    time = kpi_mach_absolute_time();
-    return core().microframes();
+    uint32_t since;
+    const uint64_t number = core().microframes(&since);
+    uint64_t passed = 0;
+    kpi_nanoseconds_to_absolutetime(uint64_t(since) * 1000, &passed);
+    time = kpi_mach_absolute_time() - passed;
+    return number;
 }
 
 IOReturn raise_power(AppleUSBHostController *self, unsigned long state) noexcept {

@@ -28,12 +28,20 @@ struct Request {
     Bytes data;
     int result = -1;
     unsigned finished{}, client{};
+    // Isochronous
+    uint64_t start{};
+    struct Transaction {
+        uint32_t offset, length, actual;
+        int result;
+        uint64_t stamp;
+    };
+    std::vector<Transaction> list;
 };
 
 // An endpoint of a device: what it answers to each transaction.
 enum class Answer { ack, nak, stall, silence, babble };
 struct Endpoint {
-    unsigned packet = 64;
+    unsigned packet = 64, burst = 1;
     std::vector<Answer> script; // used up first, then `always`
     Answer always = Answer::nak;
     std::vector<Bytes> in;      // packets for the host
@@ -82,7 +90,7 @@ Reply respond(Gadget &g, const Token &t, uint32_t count) {
         if (!e->script.empty()) {
             reply.answer = e->script.front();
             e->script.erase(e->script.begin());
-        } else if (t.in && t.number && e->in.empty()) {
+        } else if (t.in && t.number && t.type != 1 && e->in.empty()) {
             reply.answer = e->always;
         }
     }
@@ -122,6 +130,17 @@ Reply respond(Gadget &g, const Token &t, uint32_t count) {
         return reply;
     }
     assert(e && t.most == e->packet);
+    if (t.type == 1) { // no answers and no toggles, and all packets of a microframe at once
+        if (t.in && !e->in.empty()) {
+            reply.data = e->in.front();
+            e->in.erase(e->in.begin());
+        } else if (!t.in) {
+            e->out.insert(e->out.end(), t.data.begin(), t.data.end());
+            e->sizes.push_back(unsigned(t.data.size()));
+        }
+        reply.pid = 0;
+        return reply;
+    }
     if (t.in) {
         reply.data = e->in.front();
         reply.pid = pid_of(e->toggle);
@@ -148,6 +167,8 @@ struct Translator {
         bool running{}, ready{}, old{}, dropped{};
         size_t given{};
         uint32_t asked{};      // microframe of the last complete-split
+        unsigned pieces = 1;   // start-splits with data
+        bool whole = true;
     };
     std::vector<std::shared_ptr<Work>> buffers, pipeline;
     std::shared_ptr<Work> current;
@@ -162,7 +183,12 @@ struct Translator {
     static uint64_t time_of(const Work &w, size_t bytes) {
         return (bytes + 13) * (w.gadget->speed == Speed::low ? 8 : 1) * 2 / 3 + 1; // 12 Mbit/s
     }
-    void microframe(uint64_t now) {
+    void microframe(uint64_t now, uint32_t count) {
+        if (current && !(count & 7) && current->token.type & 1) { // the frame is over
+            current->dropped = true;
+            ++aborted;
+            current = nullptr;
+        }
         earlier = border;
         border = now;
     }
@@ -178,11 +204,11 @@ struct Translator {
                 ++aborted;
                 if (current == w) current = nullptr;
             }
-        std::erase_if(pipeline, [&](auto &w) { return count - w->heard > 6; });
+        std::erase_if(pipeline, [&](auto &w) { return count - w->heard > (w->token.type == 1 ? 11 : 6); });
         if (current || now < free_at) return;
         for (auto *list : {&pipeline, &buffers})
             for (auto &w : *list) {
-                if (w->ready || w->dropped || w->old || (list == &pipeline && (w->heard == count || now < border + late)))
+                if (w->ready || w->dropped || w->old || !w->whole || (list == &pipeline && (w->heard == count || now < border + late)))
                     continue;
                 current = w;
                 w->running = true;
@@ -196,16 +222,34 @@ struct Translator {
             }
     }
     enum class Shake { ack, nak, nyet, stall, error, data };
-    Shake start(Gadget &g, const Token &t, uint32_t count) {
+    Shake start(Gadget &g, const Token &t, uint32_t count, uint32_t position) {
         ++starts;
+        assert(position == bit::split_all || (t.type == 1 && !t.in));
+        assert(t.data.size() <= 188 || t.type != 1);
+        if (position == bit::split_middle || position == bit::split_end) {
+            assert((count & 7) != 6 && !t.data.empty());
+            assert(position == bit::split_end || t.data.size() == 188);
+            for (auto &w : pipeline)
+                if (same(*w, g, t) && !w->whole) {
+                    assert(w->heard + w->pieces == count); // in microframes that follow each other
+                    ++w->pieces;
+                    w->token.data.insert(w->token.data.end(), t.data.begin(), t.data.end());
+                    w->whole = position == bit::split_end;
+                    return Shake::ack;
+                }
+            assert(false);
+        }
+        assert(position == bit::split_all || t.data.size() == 188);
         const bool periodic = t.type & 1;
         if (periodic) {
             assert((count & 7) != 6);
             if (starts_at != count) starts_now = 0;
             starts_at = count;
             assert(++starts_now <= 16);
-            for (auto &w : pipeline) assert(!same(*w, g, t) || w->dropped || w->old || count - w->heard > 4);
+            for (auto &w : pipeline)
+                assert(!same(*w, g, t) || w->dropped || w->old || w->ready || count - w->heard > 4);
             pipeline.push_back(std::make_shared<Work>(Work{&g, t, count}));
+            pipeline.back()->whole = position == bit::split_all;
             return Shake::ack;
         }
         for (auto &w : buffers)
@@ -227,11 +271,13 @@ struct Translator {
             assert(w->token.pid == t.pid && w->token.most == t.most);
             if (periodic) {
                 const uint32_t after = count - w->heard;
-                assert(after >= 2 && after <= ((w->heard & 7) == 5 ? 3u : 4u) && w->asked != count);
+                assert(after >= 2 && w->asked != count);
+                if (t.type == 3) assert(after <= ((w->heard & 7) == 5 ? 3u : 4u));
+                else assert(count <= ((w->heard + 1) / 8 + 1) * 8); // at most the first one of the next frame
                 w->asked = count;
                 for (auto &other : pipeline) { // in the order of the start-splits
                     if (other == w) break;
-                    if (other->token.type == t.type && !other->old && !other->dropped)
+                    if ((other->token.type == 3 || other->token.in) && !other->old && !other->dropped)
                         assert(other->asked == count || count - other->heard < 2 || count - other->heard > 4);
                 }
             }
@@ -308,7 +354,8 @@ struct Bus {
             return at(offset) | (port ? bit::port_event : 0) |
                    (rd32(reg::channels) & at(reg::channel_mask) ? bit::channel_event : 0);
         }
-        if (offset == reg::frame) return (count & 0x3fff) | 100u << 16;
+        if (offset == reg::frame)
+            return (count & 0x3fff) | uint32_t(frame_end > time ? (frame_end - time) * 60 : 0) << 16;
         return at(offset);
     }
     void wr32(uint32_t offset, uint32_t value) {
@@ -377,6 +424,8 @@ struct Bus {
         if (value & bit::ch_in) assert(bytes == packets * most);
         else assert(packets == (bytes ? (bytes + most - 1) / most : 1));
         if (type & 1) assert(packets <= multi);
+        // USB 2.0, 5.9.2
+        if (type == 1) assert(size >> 29 == (packets == 1 ? 0u : !(value & bit::ch_in) ? 3u : packets == 2 ? 2u : 1u));
         const uint32_t at_memory = ch(n, reg::ch_dma) - address;
         assert(at_memory <= memory.size() && bytes <= memory.size() - at_memory && !(at_memory & 3));
         assert(at(reg::port) & bit::enabled);
@@ -387,6 +436,8 @@ struct Bus {
     void lock() { assert(!depth++); }
     void unlock() { assert(!--depth); }
     uint64_t now() { return time; }
+    uint64_t stamp() { return time; }
+    void copy(uint8_t *to, const uint8_t *from, uint32_t n) { std::memcpy(to, from, n); }
     void delay(unsigned us) {
         assert(!depth);
         for (unsigned i = 0; i < us; ++i) step();
@@ -406,7 +457,7 @@ struct Bus {
             if (time >= frame_end) {
                 frame_end = time + frame_us();
                 ++count;
-                translator.microframe(time);
+                translator.microframe(time, count);
                 at(reg::events) |= bit::start_of_frame;
                 if (at(reg::mask) & bit::start_of_frame) ++sofs;
             }
@@ -473,9 +524,9 @@ struct Bus {
             if (gadget && b->address == to) found = b;
         const uint32_t split = ch(n, reg::ch_split);
         Token token{number, in, type, most, pid, {}};
-        if (!in) token.data.assign(at_memory, at_memory + std::min(most, left));
+        if (!in) token.data.assign(at_memory, at_memory + (type == 1 ? left : std::min(most, left)));
         if (split & bit::split) {
-            assert(packets == 1 && gadget && gadget->speed == Speed::high && ((split >> 14) & 3) == 3);
+            assert(packets == 1 && gadget && gadget->speed == Speed::high);
             assert(!(type & 1) || ((c >> 20) & 3) == 3);
             if (!found) return error(bit::ch_error);
             assert(found->speed != Speed::high && ((split >> 7) & 127) == found->hub && (split & 127) == found->port);
@@ -495,6 +546,12 @@ struct Bus {
             if (type == 3 || !in) halt(n, bit::ch_nak);
             return;
         }
+        if (type == 1) {
+            if (in) std::copy(reply.data.begin(), reply.data.end(), at_memory);
+            assert(!in || reply.data.size() <= left);
+            ch(n, reg::ch_size) = in ? left - uint32_t(reply.data.size()) : 0;
+            return halt(n, bit::ch_done | bit::ch_ack);
+        }
         if (in && number && reply.pid != pid) return error(bit::ch_toggle);
         if (in) std::copy(reply.data.begin(), reply.data.end(), at_memory);
         const auto bytes = uint32_t(in ? reply.data.size() : token.data.size());
@@ -505,7 +562,8 @@ struct Bus {
         using Shake = Translator::Shake;
         if (!complete) {
             if (lose_starts && lose_starts--) return halt(n, bit::ch_error);
-            const bool taken = translator.start(g, token, count) == Shake::ack;
+            const uint32_t position = ch(n, reg::ch_split) & bit::split_all;
+            const bool taken = translator.start(g, token, count, position) == Shake::ack;
             return halt(n, !taken ? bit::ch_nak : token.type & 1 && quiet ? 0 : bit::ch_ack);
         }
         assert(token.data.empty());
@@ -521,7 +579,7 @@ struct Bus {
         case Shake::data: {
             // The toggle comes with the last part.
             const auto &e = g.ep.find(uint8_t(token.number | 0x80));
-            if (last && token.number && e != g.ep.end() && pid_of(!e->second.toggle) != token.pid)
+            if (last && token.number && token.type != 1 && e != g.ep.end() && pid_of(!e->second.toggle) != token.pid)
                 return halt(n, bit::ch_toggle);
             std::copy(data.begin(), data.end(), at_memory);
         }
@@ -548,6 +606,17 @@ struct Bus {
 
 struct Client {
     std::vector<Request *> order;
+    struct Data {
+        uint32_t offset, length;
+    };
+    Data transaction(Request &r, uint32_t i) { return {r.list.at(i).offset, r.list.at(i).length}; }
+    void transacted(Request &r, uint32_t i, Result result, uint32_t actual, uint64_t stamp) {
+        auto &t = r.list.at(i);
+        assert(t.result < 0 && i == r.actual);
+        t.result = int(result);
+        t.actual = actual;
+        t.stamp = stamp;
+    }
     void load(Request &r, uint32_t offset, uint8_t *to, uint32_t length) {
         assert(offset + length <= r.data.size());
         std::memcpy(to, r.data.data() + offset, length);
@@ -1316,6 +1385,189 @@ void test_sharing() {
     assert(is(a, Result::done) && g.ep[1].out == a.data);
 }
 
+Request timed(size_t count, uint32_t each, unsigned seed = 0) {
+    Request r;
+    r.length = count;
+    r.data = pattern(count * each, seed);
+    for (size_t i = 0; i < count; ++i) r.list.push_back({uint32_t(i * each), each, 0, -1, 0});
+    return r;
+}
+
+// Sound and pictures of a device in the port
+void test_isochronous() {
+    struct Case {
+        Speed speed;
+        unsigned packet, burst;
+        uint32_t interval;
+    };
+    for (const auto [speed, packet, burst, interval] :
+         {Case{Speed::full, 192, 1, 8}, Case{Speed::full, 1023, 1, 16}, Case{Speed::high, 1024, 3, 1},
+          Case{Speed::high, 1024, 2, 2}, Case{Speed::high, 200, 1, 8}})
+        for (const unsigned lag : {0u, 20u}) {
+            Rig rig;
+            rig.bus.lag = lag;
+            Gadget g{.speed = speed};
+            for (uint8_t n : {0x81, 2}) g.ep[n].packet = packet, g.ep[n].burst = burst;
+            rig.connect(g);
+            const uint32_t most = packet * burst, count = 80 / interval;
+            auto &in = rig.open(0x81, Type::isochronous, packet, interval, burst);
+            std::vector<Request> list(4, timed(count, most));
+            for (auto &r : list) std::fill(r.data.begin(), r.data.end(), 0);
+            std::vector<Bytes> sent;
+            for (size_t i = 0; i < count * list.size(); ++i) sent.push_back(pattern(i % 3 ? most : i % most, unsigned(i)));
+            g.ep[0x81].in = sent;
+            const uint64_t first = rig.host.microframes() / 8 + 5;
+            for (size_t i = 0; i < list.size(); ++i) {
+                // Without a pause between them, whether the client counts itself or not
+                const auto result = rig.host.submit(in, list[i], i ? (i & 1 ? first + (i * count * interval + 7) / 8 : 0) : first);
+                assert(result == Result::done);
+            }
+            rig.work();
+            rig.finish(list.back());
+            size_t at = 0;
+            for (auto &r : list) {
+                assert(is(r, Result::done) && r.actual == count);
+                for (auto &t : r.list) {
+                    const Bytes &expected = sent[at++];
+                    assert(t.result == int(Result::done) && t.actual == expected.size());
+                    assert(std::equal(expected.begin(), expected.end(), r.data.begin() + t.offset));
+                }
+            }
+            const auto &when = g.ep[0x81].when;
+            const uint32_t unit = speed == Speed::high ? 1 : 8;
+            assert(when.size() == sent.size());
+            const uint64_t passed = (list[1].start - list[0].start) / unit;
+            assert(when[count] - when[0] == passed);
+            for (size_t i = 1; i < count; ++i) assert(when[i] - when[i - 1] == interval / unit);
+
+            // Data for the device may change until shortly before its time.
+            auto &out = rig.open(2, Type::isochronous, packet, interval, burst);
+            auto sound = timed(count, most, 1);
+            sound.list[1].length = 7;
+            sound.list[2].length = 0;
+            assert(rig.host.submit(out, sound, 0) == Result::done);
+            rig.work();
+            std::fill(sound.data.begin(), sound.data.end(), 0x55);
+            rig.finish(sound);
+            assert(g.ep[2].sizes[1] == 7 && g.ep[2].sizes[2] == 0 && g.ep[2].out == Bytes(g.ep[2].out.size(), 0x55));
+            assert(g.ep[2].out.size() == size_t(count - 2) * most + 7);
+
+            // Too early
+            auto old = timed(count, most);
+            assert(rig.host.submit(in, old, rig.host.microframes() / 8) == Result::late);
+        }
+}
+
+// Held up for longer than the slots last, aborted, and unplugged
+void test_isochronous_trouble() {
+    Rig rig;
+    Gadget g{.speed = Speed::high};
+    g.ep[0x81].packet = 1024;
+    rig.connect(g);
+    auto &in = rig.open(0x81, Type::isochronous, 1024, 1);
+    auto a = timed(400, 1024), b = timed(80, 1024), c = timed(80, 1024), d = timed(80, 1024);
+    assert(rig.host.submit(in, a, 0) == Result::done);
+    rig.work();
+    rig.run(5000);
+    rig.bus.delay(15000); // the thread doesn't run
+    rig.finish(a);
+    unsigned late = 0;
+    for (auto &t : a.list) {
+        late += t.result == int(Result::late);
+        assert(t.result == int(Result::late) || t.result == int(Result::done));
+    }
+    assert(late > 60 && late < 130 && a.list.back().result == int(Result::done));
+
+    b.client = 1;
+    for (auto *r : {&b, &c}) assert(rig.host.submit(in, *r, 0) == Result::done);
+    rig.work();
+    rig.run(3000);
+    rig.host.abort(in, Result::aborted, [](const Request &r) { return r.client == 1; });
+    rig.work();
+    assert(is(b, Result::aborted) && b.actual < 80 && b.list.back().result < 0);
+    rig.finish(c);
+    assert(is(c, Result::done) && c.list.back().result == int(Result::done));
+    assert(rig.host.submit(in, d, 0) == Result::done);
+    rig.work();
+    rig.run(3000);
+    rig.bus.unplug();
+    rig.run(1000);
+    assert(is(d, Result::no_response) && rig.host.submit(in, a, 0) == Result::no_response);
+}
+
+// Headsets and webcams through a hub, next to a keyboard and a drive
+void test_split_isochronous() {
+    for (const unsigned lag : {0u, 20u})
+        for (const unsigned size : {48u, 188u, 200u, 400u, 640u}) {
+            Rig rig;
+            rig.bus.lag = lag;
+            Gadget hub, set, mouse{.speed = Speed::low}, drive;
+            rig.connect_hub(hub, {&set, &mouse, &drive});
+            auto &moves = rig.open(mouse, 0x81, Type::interrupt, 8, 64);
+            auto &speaker = rig.open(set, 1, Type::isochronous, size, 8);
+            auto &microphone = rig.open(set, 0x82, Type::isochronous, 96, 8);
+            auto &disk = rig.open(drive, 0x81, Type::bulk, 64);
+            auto move = bulk(Bytes(8)), read = bulk(Bytes(6400));
+            const Bytes files = pattern(6400, 9);
+            drive.ep[0x81].in = packets(files, 64);
+            rig.submit(disk, read);
+            rig.submit(moves, move);
+            auto sound = timed(100, size, 3), voice = timed(100, 96);
+            sound.list[5].length = 0;
+            sound.list[6].length = size / 2;
+            std::vector<Bytes> said;
+            for (size_t i = 0; i < 100; ++i) said.push_back(pattern(i % 5 ? 96 : i, unsigned(i)));
+            set.ep[0x82].in = said;
+            assert(rig.host.submit(speaker, sound, 0) == Result::done);
+            assert(rig.host.submit(microphone, voice, 0) == Result::done);
+            rig.work();
+            rig.run(50000);
+            mouse.ep[0x81].in = {pattern(4)};
+            rig.finish(sound);
+            rig.finish(voice);
+            rig.finish(move);
+            rig.finish(read);
+            Bytes heard;
+            for (auto &t : sound.list) {
+                assert(t.result == int(Result::done) && t.actual == t.length);
+                heard.insert(heard.end(), sound.data.begin() + t.offset, sound.data.begin() + t.offset + t.length);
+            }
+            assert(set.ep[1].out == heard);
+            for (size_t i = 0; i < 100; ++i) {
+                const auto &t = voice.list[i];
+                assert(t.result == int(Result::done) && t.actual == said[i].size());
+                assert(std::equal(said[i].begin(), said[i].end(), voice.data.begin() + t.offset));
+            }
+            assert(!rig.bus.translator.aborted && read.data == files && is(move, Result::done));
+        }
+    // The largest packet takes almost the whole frame.
+    for (const unsigned size : {600u, 1023u}) {
+        Rig rig;
+        Gadget hub, camera;
+        rig.connect_hub(hub, {&camera});
+        auto &in = rig.open(camera, 0x81, Type::isochronous, size, 8);
+        assert(!rig.try_open(rig.target(camera, 0x82, Type::isochronous, 1023, 8)));
+        auto a = timed(60, size);
+        std::vector<Bytes> sent;
+        for (size_t i = 0; i < 60; ++i) sent.push_back(pattern(i % 4 == 3 ? i * 7 : size, unsigned(i)));
+        camera.ep[0x81].in = sent;
+        camera.ep[0x81].script = {Answer::ack, Answer::silence}; // one gets lost
+        assert(rig.host.submit(in, a, 0) == Result::done);
+        rig.work();
+        rig.finish(a);
+        for (size_t i = 0, at = 0; i < 60; ++i) {
+            if (i == 1) {
+                assert(a.list[i].result == int(Result::no_response) && !a.list[i].actual);
+                continue;
+            }
+            const auto &expected = sent[at++];
+            assert(a.list[i].result == int(Result::done) && a.list[i].actual == expected.size());
+            assert(std::equal(expected.begin(), expected.end(), a.data.begin() + a.list[i].offset));
+        }
+        assert(!rig.bus.translator.aborted && rig.bus.translator.parts > 60);
+    }
+}
+
 void test_suspend() {
     Rig rig;
     Gadget g;
@@ -1390,6 +1642,9 @@ int main() {
     test_plan();
     test_slow_hub();
     test_sharing();
+    test_isochronous();
+    test_isochronous_trouble();
+    test_split_isochronous();
     test_suspend();
     test_time();
     std::puts("USB host controller: ok");

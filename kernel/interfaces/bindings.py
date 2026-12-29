@@ -436,6 +436,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOWorkLoop_closeGate", "__ZN10IOWorkLoop9closeGateEv"),
     ("kpi_IOWorkLoop_openGate", "__ZN10IOWorkLoop8openGateEv"),
     ("kpi_OSBitAndAtomic", "_OSBitAndAtomic"),
+    ("kpi_memcpy", "_memcpy"),
     ("kpi_IOPMPowerSource_powerSource", "__ZN15IOPMPowerSource11powerSourceEv"),
     # USB device mode (drivers/usb/device)
     ("kpi_vtable_IOUSBDeviceController", "__ZTV21IOUSBDeviceController"),
