@@ -203,7 +203,7 @@ An HDMI output appears when a monitor that takes sound is connected, and disappe
 As on Raspberry Pi OS, `snd-dummy` is a module in the `modules-load` list. New installations have it on, and removing it turns Dummy off. On an existing drive, add it to the list:
 
 ```text
-modules-load=dwc2,g_ether,snd-dummy
+modules-load=snd-dummy
 ```
 
 ### Checking the boot display

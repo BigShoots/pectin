@@ -297,7 +297,7 @@ class Tests(unittest.TestCase):
                 roots.add(root)
                 self.assertEqual((work / "boot/config.txt").read_bytes(), config)
                 self.assertEqual((work / "boot/cmdline.txt").read_text(),
-                                 f"console=serial0,115200 quiet root=PARTUUID={str(root).upper()} modules-load=dwc2,g_ether,snd-dummy\n")
+                                 f"console=serial0,115200 quiet root=PARTUUID={str(root).upper()} modules-load=snd-dummy\n")
                 self.assertTrue((work / "boot/.metadata_never_index").is_file())
                 self.assertEqual((work / "boot/nvram.bin").read_bytes(), layout.empty_banks())
             self.assertEqual(len(roots), 2)
@@ -319,8 +319,7 @@ class Tests(unittest.TestCase):
         boards = ("[board-type=0x17]", "[pi500]", "[cm5]")
         common = ["kernel=kernel_2712.img", "kernel_address=0x80000", "initramfs nvram.bin 0x08000000", "uart_2ndstage=0",
                   "framebuffer_depth=32", "framebuffer_ignore_alpha=1",
-                  "pciex4_reset=0", "dtparam=pciex1", "pciex1_reset=0",
-                  "dtoverlay=dwc2,dr_mode=peripheral"]
+                  "pciex4_reset=0", "dtparam=pciex1", "pciex1_reset=0"]
         for board in boards:
             with self.subTest(board=board):
                 active, settings = True, []
@@ -333,6 +332,8 @@ class Tests(unittest.TestCase):
                 expected = common.copy()
                 if board == "[board-type=0x17]":
                     expected.extend(["dtparam=uart0=on", "dtparam=i2c_arm=on", "dtparam=spi=on"])
+                if board == "[cm5]":
+                    expected.append("dtoverlay=dwc2,dr_mode=host")
                 self.assertCountEqual(settings, expected)
 
     def test_reject_old_or_disk_specific_runtime(self):
@@ -584,7 +585,7 @@ class Tests(unittest.TestCase):
         cmd_tpl = (prepare.ROOT / "config/cmdline.txt").read_text()
         cfg_tpl = (prepare.ROOT / "config/config.txt").read_text()
 
-        gadget = " modules-load=dwc2,g_ether,snd-dummy"
+        gadget = " modules-load=snd-dummy"
         cases = [
             ("logo", "brief", f"console=serial0,115200 quiet root=PARTUUID={uid}{gadget}\n"),
             ("logo", "verbose", f"console=serial0,115200 root=PARTUUID={uid}{gadget}\n"),

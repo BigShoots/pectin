@@ -1,25 +1,23 @@
 # USB-C port
 
-The port has two uses: a network connection to a computer, or [USB devices](#usb-devices).
+Besides power, the port has two uses: a network connection to a computer, or [USB devices](#usb-devices).
 
 One cable from the Pi’s USB-C port to a computer powers the Pi and makes a network connection between the two. Use it to reach a Pi with no display and no other network, for example with `ssh name@my-pi.local`.
 
-It works between a Pi 500+ and a Mac without further setup, at about 300 Mbit/s in each direction. Windows and Linux are untested.
+It works between a Pi 500+ and a Mac at about 300 Mbit/s in each direction. Windows and Linux are untested.
 
 ## Turning it on
 
-New installations have it on. It needs both lines, as on Raspberry Pi OS:
+By default, the port takes USB devices on the Compute Module 5 and is for power only on the other boards. For the network connection, change two files:
 
-- At the end of `BOOT/config.txt`: `dtoverlay=dwc2,dr_mode=peripheral`
-- In `BOOT/cmdline.txt`, on the same line as the other options: `modules-load=dwc2,g_ether`. Other modules can follow, such as `snd-dummy`.
+- At the end of `BOOT/config.txt`, uncomment or add `dtoverlay=dwc2,dr_mode=peripheral`. On a Compute Module 5, also remove `dtoverlay=dwc2,dr_mode=host` under `[cm5]`.
+- In `BOOT/cmdline.txt`, add `dwc2,g_ether` to the list of modules: `modules-load=dwc2,g_ether,snd-dummy`. Keep everything on one line.
 
-For an existing installation, [mount BOOT](runtime.md#maintaining-the-boot-volume), add both and copy `overlays/dwc2.dtbo` from the [runtime](runtime.md#device-trees) to `BOOT/overlays/`. Unmount BOOT and restart.
-
-To use the port for power only, remove `dwc2,g_ether` from `modules-load`. Other USB modules, such as `g_serial`, aren’t supported.
+[Mount BOOT](runtime.md#maintaining-the-boot-volume), edit both, unmount BOOT and restart. If `BOOT/overlays/dwc2.dtbo` is missing, copy it from the [runtime](runtime.md#device-trees). Other USB modules, such as `g_serial`, aren’t supported.
 
 ## USB devices
 
-Keyboards, drives, hubs, headsets and webcams can use the port instead. **This mode is in testing.** In `config.txt`, change the line to:
+Keyboards, drives, hubs, headsets and webcams can use the port instead. **This mode is in testing.** Use this line in `config.txt`:
 
 ```
 dtoverlay=dwc2,dr_mode=host
