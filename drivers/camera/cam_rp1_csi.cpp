@@ -46,6 +46,7 @@ using KextI2c = DwI2cMaster<MmioBusAdapter, void (*)(uint32_t) noexcept>;
 /* Extensible per-sensor operation hooks */
 struct CamSensorOps {
     SensorId id;
+    const CamModeSpec *video_mode; /* 1280x720@30 for UVC, null while the mode is missing */
     I2cStatus (*init_mode)(KextI2c &i2c, uint32_t mode_idx, bool test_pattern,
                            CamModeSpec &out_mode) noexcept;
     I2cStatus (*set_stream)(KextI2c &i2c, bool on) noexcept;
@@ -75,35 +76,32 @@ I2cStatus imx219_set_gain_op(KextI2c &i2c, uint32_t gain_x256) noexcept {
     return i2c.write_reg16_u8(kImx219I2cAddr, kImx219RegAnalogGain, reg);
 }
 
-/* --- OV5647 (v1) / IMX708 (v3) / IMX477 (HQ) / IMX296 (GS) structured hooks --- */
-I2cStatus sensor_mode_staged_op(KextI2c &, uint32_t, bool, CamModeSpec &) noexcept {
-    /* Mode PLL tables for v1/v3/HQ/GS will be promoted once verified on live sensors. */
-    return I2cStatus::InvalidArg;
+/* --- OV5647 (Raspberry Pi Camera Module v1) full ops --- */
+I2cStatus ov5647_init_mode_op(KextI2c &i2c, uint32_t, bool test_pattern, CamModeSpec &out_mode) noexcept {
+    /* One mode: 1280x720@30 */
+    I2cStatus st = i2c.write_reg16_u8(kOv5647I2cAddr, kOv5647RegReset, 1u);
+    if (st != I2cStatus::Ok) return st;
+    kpi_IOSleep(10u);
+    out_mode = kOv5647Mode;
+    return ov5647_configure_mode(i2c, test_pattern);
 }
 
 I2cStatus ov5647_set_stream_op(KextI2c &i2c, bool on) noexcept {
-    if (on) {
-        (void)i2c.write_reg16_u8(0x36u, 0x4800u, 0x04u);
-        (void)i2c.write_reg16_u8(0x36u, 0x4202u, 0x00u);
-        return i2c.write_reg16_u8(0x36u, 0x0100u, 0x01u);
-    }
-    (void)i2c.write_reg16_u8(0x36u, 0x4202u, 0x0Fu);
-    (void)i2c.write_reg16_u8(0x36u, 0x4800u, 0x25u);
-    return i2c.write_reg16_u8(0x36u, 0x0100u, 0x00u);
+    return ov5647_set_stream(i2c, on);
 }
 
-I2cStatus ov5647_set_exposure_op(KextI2c &i2c, uint32_t lines, uint16_t) noexcept {
-    const uint32_t exp16 = (lines & 0xFFFFu) << 4;
-    I2cStatus st = i2c.write_reg16_u8(0x36u, 0x3500u, static_cast<uint8_t>((exp16 >> 16) & 0x0Fu));
-    if (st != I2cStatus::Ok) return st;
-    st = i2c.write_reg16_u8(0x36u, 0x3501u, static_cast<uint8_t>((exp16 >> 8) & 0xFFu));
-    if (st != I2cStatus::Ok) return st;
-    return i2c.write_reg16_u8(0x36u, 0x3502u, static_cast<uint8_t>(exp16 & 0xFFu));
+I2cStatus ov5647_set_exposure_op(KextI2c &i2c, uint32_t lines, uint16_t vts) noexcept {
+    return ov5647_set_exposure(i2c, lines, vts);
 }
 
 I2cStatus ov5647_set_gain_op(KextI2c &i2c, uint32_t gain_x256) noexcept {
-    const uint16_t g = static_cast<uint16_t>((gain_x256 >> 4) & 0x03FFu);
-    return i2c.write_reg16_u16be(0x36u, 0x350Au, (g < 16u) ? 16u : g);
+    return i2c.write_reg16_u16be(kOv5647I2cAddr, kOv5647RegGain, ov5647_gain_x256_to_reg(gain_x256));
+}
+
+/* --- IMX708 (v3) / IMX477 (HQ) / IMX296 (GS) structured hooks --- */
+I2cStatus sensor_mode_staged_op(KextI2c &, uint32_t, bool, CamModeSpec &) noexcept {
+    /* Mode PLL tables for v1/v3/HQ/GS will be promoted once verified on live sensors. */
+    return I2cStatus::InvalidArg;
 }
 
 I2cStatus imx708_477_set_stream_op(KextI2c &i2c, bool on) noexcept {
@@ -140,15 +138,15 @@ I2cStatus imx296_noop_gain_op(KextI2c &, uint32_t) noexcept {
 }
 
 inline constexpr CamSensorOps kSensorOpsTable[] = {
-    { SensorId::Imx219, imx219_init_mode_op, imx219_set_stream_op,
+    { SensorId::Imx219, &kImx219Modes[1], imx219_init_mode_op, imx219_set_stream_op,
       imx219_set_exposure_op, imx219_set_gain_op },
-    { SensorId::Ov5647, sensor_mode_staged_op, ov5647_set_stream_op,
+    { SensorId::Ov5647, &kOv5647Mode, ov5647_init_mode_op, ov5647_set_stream_op,
       ov5647_set_exposure_op, ov5647_set_gain_op },
-    { SensorId::Imx708, sensor_mode_staged_op, imx708_477_set_stream_op,
+    { SensorId::Imx708, nullptr, sensor_mode_staged_op, imx708_477_set_stream_op,
       imx708_477_set_exposure_op, imx708_477_set_gain_op },
-    { SensorId::Imx477, sensor_mode_staged_op, imx708_477_set_stream_op,
+    { SensorId::Imx477, nullptr, sensor_mode_staged_op, imx708_477_set_stream_op,
       imx708_477_set_exposure_op, imx708_477_set_gain_op },
-    { SensorId::Imx296, sensor_mode_staged_op, imx296_set_stream_op,
+    { SensorId::Imx296, nullptr, sensor_mode_staged_op, imx296_set_stream_op,
       imx296_noop_ctrl_op, imx296_noop_gain_op },
 };
 
@@ -669,6 +667,8 @@ bool get_port_info(uint32_t port, CamPortStatus &out) noexcept {
     out.streaming = ps.streaming;
     out.mono = ps.probe.mono;
     out.vcm_present = ps.probe.vcm_present;
+    out.video_ready = ps.ops && ps.ops->video_mode;
+    out.video_lines = out.video_ready ? ps.ops->video_mode->vts_default : 0u;
     out.sensor_id = ps.probe.id;
     out.raw_chip_id = ps.probe.raw_id_reg;
     out.dphy_version = ps.dphy_version;

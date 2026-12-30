@@ -832,7 +832,7 @@ struct AeAwbController {
     }
 };
 
-/* Convert UVC exposure_100us (1..330) to IMX219 coarse integration lines (for 30 fps VTS=1763). */
+/* Convert UVC exposure_100us (1..330) to sensor lines (IMX219: 1763 per frame at 30 fps). */
 inline constexpr uint32_t uvc_exposure_100us_to_lines(uint32_t exp_100us, uint16_t vts = 1763u) noexcept {
     /* 1 frame = 333.3 * 100us = vts lines -> lines = exp_100us * vts / 333 */
     const uint32_t lines = (exp_100us * static_cast<uint32_t>(vts)) / 333u;

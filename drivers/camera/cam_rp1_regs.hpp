@@ -401,7 +401,7 @@ struct DphyHsFreqEntry {
 /* Synopsys DesignWare MIPI D-PHY 1.5 Gbps hsfreqrange lookup table (80..1500 Mbps).
  * Verified against Synopsys D-PHY Databook Table 5-7 & Linux Synopsys D-PHY / rp1-cfe drivers.
  * Covers all 5 official Pi camera sensors:
- *   OV5647  (280 MHz DDR =  560 Mbps -> 0x37)
+ *   OV5647  (221 MHz DDR =  442 Mbps -> 0x05)
  *   IMX708  (450 MHz DDR =  900 Mbps -> 0x29)
  *   IMX477  (450 MHz DDR =  900 Mbps -> 0x29)
  *   IMX219  (456 MHz DDR =  912 Mbps -> 0x29)
@@ -668,7 +668,7 @@ inline constexpr SensorProbeEntry kSensorProbeTable[] = {
     {
         SensorId::Ov5647, "ov5647", "Raspberry Pi Camera Module v1 (OV5647)",
         0x36u, 0x300Au, SensorReadOrder::BigEndian16, 0xFFFFu, 0u, 0x5647u,
-        0x00u, 2u, 280u, kMipiDtRaw10, false, /* probe + stream/ctrl verified; mode PLL table staged */
+        0x00u, 2u, 221u, kMipiDtRaw10, true,
     },
     {
         SensorId::Imx708, "imx708", "Raspberry Pi Camera Module 3 (IMX708)",
@@ -934,7 +934,134 @@ inline bool probe_known_sensors(DwI2cMaster<Bus, DelayUs> &i2c, SensorProbeResul
 }
 
 /* =========================================================================
- * 7. Fast Integer-Only Bayer RGGB10 -> NV12 (4:2:0)
+ * 7. OmniVision OV5647 Mode Table & Exposure/Gain Math (Camera Module 1)
+ * ========================================================================= */
+inline constexpr uint8_t  kOv5647I2cAddr         = 0x36u;
+inline constexpr uint16_t kOv5647RegStandby      = 0x0100u; /* 0=standby, 1=stream */
+inline constexpr uint16_t kOv5647RegReset        = 0x0103u;
+inline constexpr uint16_t kOv5647RegExposure     = 0x3500u; /* 20 bits, in 1/16 lines */
+inline constexpr uint16_t kOv5647RegManual       = 0x3503u; /* bit0=exposure, bit1=gain */
+inline constexpr uint16_t kOv5647RegGain         = 0x350au; /* 10 bits, 16 = 1.0x */
+inline constexpr uint16_t kOv5647RegYStart       = 0x3802u;
+inline constexpr uint16_t kOv5647RegYEnd         = 0x3806u;
+inline constexpr uint16_t kOv5647RegXOutputSize  = 0x3808u;
+inline constexpr uint16_t kOv5647RegYOutputSize  = 0x380au;
+inline constexpr uint16_t kOv5647RegLineLength   = 0x380cu;
+inline constexpr uint16_t kOv5647RegFrameLength  = 0x380eu;
+inline constexpr uint16_t kOv5647RegYOffset      = 0x3812u;
+inline constexpr uint16_t kOv5647RegFrameOff     = 0x4202u; /* 0x0f = send no frames */
+inline constexpr uint16_t kOv5647RegMipiCtrl     = 0x4800u;
+inline constexpr uint16_t kOv5647RegAwb          = 0x5001u;
+inline constexpr uint16_t kOv5647RegTestPattern  = 0x503du; /* 0x80 = color bars */
+
+/* MIPI_CTRL00: the clock lane rests between lines, and is off while stopped. */
+inline constexpr uint8_t kOv5647MipiStream       = 0x24u;
+inline constexpr uint8_t kOv5647MipiStop         = 0x25u;
+
+inline constexpr uint32_t kOv5647PixelRateHz     = 88333333u; /* 24 MHz input, multiplier 106 */
+
+/* 1280x720 @ 30 fps: 2x2 binned, the middle 1440 of the 1920 rows that the 4:3 mode reads.
+ * 88,333,333 / (1796 * 1639) = 30.008 fps. */
+inline constexpr CamModeSpec kOv5647Mode = {
+    "1280x720@30 (2x2 16:9)",
+    1280u, 720u, 30u,
+    32u, 258u, 2560u, 1440u,
+    1u, 1u, 1796u, 1639u,
+    kMipiDtRaw10, 10u,
+};
+static_assert(kOv5647PixelRateHz / (kOv5647Mode.line_length_pck * kOv5647Mode.vts_default) == kOv5647Mode.fps);
+
+/* Modified from the 1280x960 mode of Espressif's ov5647 driver. The sensor's own
+ * exposure control is left out, because Pectin controls exposure and gain.
+ * Copyright (c) 2025 Espressif Systems (Shanghai) CO LTD
+ * Apache-2.0, see third_party/licenses/espressif.txt. */
+template <class Sensor>
+inline I2cStatus ov5647_tune(Sensor &sensor) noexcept {
+    struct Setting { uint16_t address; uint8_t value; };
+    constexpr Setting settings[] = {
+        /* 10-bit output, PLL, two MIPI lanes */
+        {0x3034, 0x1a}, {0x3035, 0x21}, {0x3036, 0x6a}, {0x303c, 0x11}, {0x3106, 0xf5},
+        {0x3000, 0x00}, {0x3001, 0x00}, {0x3002, 0x00}, {0x3016, 0x08}, {0x3017, 0xe0},
+        {0x3018, 0x44}, {0x301c, 0xf8}, {0x301d, 0xf0}, {0x3b07, 0x0c}, {0x4837, 0x16},
+        /* 2x2 binning, picture upright */
+        {0x3820, 0x01}, {0x3821, 0x03}, {0x3814, 0x31}, {0x3815, 0x31}, {0x3827, 0xec},
+        {0x370c, 0x03}, {0x3612, 0x59}, {0x3618, 0x00}, {0x3212, 0xa0},
+        /* columns */
+        {0x3800, 0x00}, {0x3801, 0x18}, {0x3804, 0x0a}, {0x3805, 0x27}, {0x3811, 0x04},
+        /* lens shading and black level */
+        {0x5000, 0xff}, {0x583e, 0xf0}, {0x583f, 0x40}, {0x5003, 0x08}, {0x5a00, 0x08},
+        {0x4000, 0x09}, {0x4001, 0x02}, {0x4004, 0x04},
+        /* analog tuning */
+        {0x3630, 0x2e}, {0x3632, 0xe2}, {0x3633, 0x23}, {0x3634, 0x44}, {0x3636, 0x06},
+        {0x3620, 0x64}, {0x3621, 0xe0}, {0x3600, 0x37}, {0x3704, 0xa0}, {0x3703, 0x5a},
+        {0x3715, 0x78}, {0x3717, 0x01}, {0x3731, 0x02}, {0x370b, 0x60}, {0x3705, 0x1a},
+        {0x3f05, 0x02}, {0x3f06, 0x10}, {0x3f01, 0x0a},
+    };
+    for (auto setting : settings) {
+        auto st = sensor.write_reg16_u8(kOv5647I2cAddr, setting.address, setting.value);
+        if (st != I2cStatus::Ok) return st;
+    }
+    return I2cStatus::Ok;
+}
+
+template <class Sensor>
+inline I2cStatus ov5647_set_exposure(Sensor &sensor, uint32_t lines, uint16_t vts) noexcept {
+    /* The same margin of four lines to the end of the frame as on the IMX219 */
+    const uint32_t value = static_cast<uint32_t>(imx219_clamp_exposure(lines, vts)) << 4;
+    const auto st = sensor.write_reg16_u8(kOv5647I2cAddr, kOv5647RegExposure, static_cast<uint8_t>(value >> 16));
+    if (st != I2cStatus::Ok) return st;
+    return sensor.write_reg16_u16be(kOv5647I2cAddr, kOv5647RegExposure + 1u, static_cast<uint16_t>(value));
+}
+
+inline constexpr uint16_t ov5647_gain_x256_to_reg(uint32_t gain_x256) noexcept {
+    const uint32_t reg = gain_x256 / 16u;
+    return static_cast<uint16_t>((reg < 16u) ? 16u : ((reg > 1023u) ? 1023u : reg));
+}
+
+/* Program the mode after a reset. The sensor stays in standby with its lanes idle. */
+template <class Sensor>
+inline I2cStatus ov5647_configure_mode(Sensor &sensor, bool test_pattern_bars = false) noexcept {
+    constexpr const CamModeSpec &mode = kOv5647Mode;
+    auto set = [&](uint16_t reg, uint8_t value) {
+        return sensor.write_reg16_u8(kOv5647I2cAddr, reg, value);
+    };
+    auto pair = [&](uint16_t reg, uint16_t value) {
+        return sensor.write_reg16_u16be(kOv5647I2cAddr, reg, value);
+    };
+    /* The 4:3 mode reads rows 12 to 1943. Drop 240 of them at each end. */
+    constexpr uint16_t y_start = 12u + 240u, y_end = 1943u - 240u;
+    auto st = set(kOv5647RegMipiCtrl, kOv5647MipiStop);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegFrameOff, 0x0fu);
+    if (st == I2cStatus::Ok) st = ov5647_tune(sensor);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegYStart, y_start);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegYEnd, y_end);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegXOutputSize, mode.width);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegYOutputSize, mode.height);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegLineLength, mode.line_length_pck);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegFrameLength, mode.vts_default);
+    /* Upright, the sensor sends GBRG at the even offset 2. One row further down it's RGGB. */
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegYOffset, 3u);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegManual, 3u);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegAwb, 0u);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegTestPattern, test_pattern_bars ? 0x80u : 0u);
+    if (st == I2cStatus::Ok) st = ov5647_set_exposure(sensor, mode.vts_default / 2u, mode.vts_default);
+    if (st == I2cStatus::Ok) st = pair(kOv5647RegGain, ov5647_gain_x256_to_reg(256u));
+    return st;
+}
+
+template <class Sensor>
+inline I2cStatus ov5647_set_stream(Sensor &sensor, bool on) noexcept {
+    auto set = [&](uint16_t reg, uint8_t value) {
+        return sensor.write_reg16_u8(kOv5647I2cAddr, reg, value);
+    };
+    auto st = set(kOv5647RegMipiCtrl, on ? kOv5647MipiStream : kOv5647MipiStop);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegFrameOff, on ? 0u : 0x0fu);
+    if (st == I2cStatus::Ok) st = set(kOv5647RegStandby, on ? 1u : 0u);
+    return st;
+}
+
+/* =========================================================================
+ * 8. Fast Integer-Only Bayer RGGB10 -> NV12 (4:2:0)
  *    Safe inside ARM64 kernel (-mgeneral-regs-only, zero FP/NEON registers).
  * ========================================================================= */
 inline constexpr uint8_t clamp_u8(int32_t v) noexcept {

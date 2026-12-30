@@ -339,6 +339,35 @@ void test_sensor_probe_and_imx219() {
         SensorProbeResult res{};
         assert(probe_known_sensors(i2c, res));
         assert(res.id == SensorId::Ov5647 && res.raw_id_reg == 0x5647u);
+        assert(res.entry->full_mode_init_ready);
+
+        /* 1280x720@30, still in standby with idle lanes */
+        assert(ov5647_configure_mode(i2c) == I2cStatus::Ok);
+        auto &r = bus.slaves[0x36u].regs;
+        auto word = [&](uint16_t reg) { return r[reg] * 256u + r[reg + 1]; };
+        assert(r.count(kOv5647RegStandby) == 0u);
+        assert(r[kOv5647RegMipiCtrl] == 0x25u && r[kOv5647RegFrameOff] == 0x0fu);
+        assert(word(kOv5647RegXOutputSize) == 1280u && word(kOv5647RegYOutputSize) == 720u);
+        assert(word(kOv5647RegLineLength) == 1796u && word(kOv5647RegFrameLength) == 1639u);
+        /* The binned window holds the picture and its offset, and an odd offset makes GBRG RGGB. */
+        const uint32_t rows = (word(kOv5647RegYEnd) - word(kOv5647RegYStart) + 1u) / 2u;
+        assert(word(kOv5647RegYOffset) % 2u == 1u && word(kOv5647RegYOffset) + 720u <= rows);
+        assert(word(0x3804u) - word(0x3800u) + 1u >= (1280u + r[0x3811u]) * 2u);
+        assert(r[kOv5647RegManual] == 3u && r[kOv5647RegAwb] == 0u && r[kOv5647RegTestPattern] == 0u);
+        assert(word(kOv5647RegExposure + 1u) == (1639u / 2u) << 4 && word(kOv5647RegGain) == 16u);
+
+        /* Exposure in 1/16 lines with four lines of margin, gain in 1/16 */
+        assert(ov5647_set_exposure(i2c, 5000u, 1639u) == I2cStatus::Ok);
+        assert(r[kOv5647RegExposure] == 0u && word(kOv5647RegExposure + 1u) == 1635u << 4);
+        assert(ov5647_set_exposure(i2c, 0x1234u, 0x7fffu) == I2cStatus::Ok);
+        assert(r[kOv5647RegExposure] == 1u && word(kOv5647RegExposure + 1u) == 0x2340u);
+        assert(ov5647_gain_x256_to_reg(128u) == 16u && ov5647_gain_x256_to_reg(256u) == 16u);
+        assert(ov5647_gain_x256_to_reg(2048u) == 128u && ov5647_gain_x256_to_reg(99999u) == 1023u);
+
+        assert(ov5647_set_stream(i2c, true) == I2cStatus::Ok);
+        assert(r[kOv5647RegStandby] == 1u && r[kOv5647RegMipiCtrl] == 0x24u && r[kOv5647RegFrameOff] == 0u);
+        assert(ov5647_set_stream(i2c, false) == I2cStatus::Ok);
+        assert(r[kOv5647RegStandby] == 0u && r[kOv5647RegMipiCtrl] == 0x25u && r[kOv5647RegFrameOff] == 0x0fu);
     }
 
     /* 4. IMX708 (v3) + DW9807 VCM */
@@ -404,7 +433,7 @@ void test_dphy_and_csi2() {
     assert(!dphy_lookup_hsfreqrange(1501u, code));
 
     /* All 5 official Pi cameras' link frequencies (DDR = 2 * link_freq_mhz) */
-    assert(dphy_lookup_hsfreqrange(280u * 2u, code) && code == 0x37u); /* OV5647: 560 Mbps */
+    assert(dphy_lookup_hsfreqrange(221u * 2u, code) && code == 0x05u); /* OV5647: 442 Mbps */
     assert(dphy_lookup_hsfreqrange(450u * 2u, code) && code == 0x29u); /* IMX708/477: 900 Mbps */
     assert(dphy_lookup_hsfreqrange(456u * 2u, code) && code == 0x29u); /* IMX219: 912 Mbps */
     assert(dphy_lookup_hsfreqrange(594u * 2u, code) && code == 0x3bu); /* IMX296: 1188 Mbps */

@@ -15,6 +15,8 @@ Thank you to the ravynOS community and the developers of the open-source project
 
 The twelve settings in [`imx219_tune`](drivers/camera/cam_rp1_regs.hpp) are adapted from [Zephyr’s IMX219 driver](https://github.com/zephyrproject-rtos/zephyr/blob/b1f715b45efc9d36f757394d7128609842fdc76c/drivers/video/imx219.c#L118-L140), copyright 2022–2023 Circuit Valley and 2024–2025 tinyVision.ai Inc., under the [Apache License 2.0](third_party/licenses/zephyr.txt).
 
+The settings in [`ov5647_tune`](drivers/camera/cam_rp1_regs.hpp) are adapted from [Espressif’s OV5647 driver](https://github.com/espressif/esp-video-components/blob/ba2aa522501439bd51e0c54c4457b374994b57e8/esp_cam_sensor/sensors/ov5647/private_include/ov5647_mipi_2lane_24Minput_1280x960_raw10_45fps.h), copyright 2025 Espressif Systems (Shanghai) CO LTD, under the [Apache License 2.0](third_party/licenses/espressif.txt). The rows and the frame length are changed for 1280 × 720 at 30 fps. The [Linux driver](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/media/i2c/ov5647.c) was a reference for the exposure, gain and color order. No code was copied from it.
+
 ## USB-C port
 
 The DWC2 drivers for the [device](drivers/usb/device/dwc2.hpp) and [host](drivers/usb/host/dwc2_host.hpp) mode are Pectin’s own. [TinyUSB’s driver](https://github.com/hathach/tinyusb/blob/69c6e5875ab69c84bbee600b11e03e315d6eeaa5/src/portable/synopsys/dwc2/dcd_dwc2.c), the [Linux driver](https://github.com/raspberrypi/linux/tree/62b7f1a1659cec9ec87828a82ec956b1d1c2f5fc/drivers/usb/dwc2) and Raspberry Pi’s [BCM2835 peripherals manual](https://pip.raspberrypi.com/documents/RP-008249-DS-bcm2835-peripherals.pdf#page=200) were references for the registers and the order of the steps. No code was copied.

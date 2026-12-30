@@ -199,7 +199,8 @@ struct UvcCamSlot {
     uint32_t cam_port;       /* 0 = CAM0, 1 = CAM1 */
     uint32_t usb_port_num;   /* 1-based USB root hub port */
     uint16_t usb_addr;       /* 1 or 2 */
-    bool csi_capture_ready;  /* true for IMX219 (full mode init); false -> color bars */
+    bool csi_capture_ready;  /* false -> color bars, the sensor has no 1280x720 mode yet */
+    uint16_t frame_lines;    /* frame length of the 1280x720 mode */
     IOLock *lock;
     AppleUSBHostPort *usb_port;
     IOUSBHostDevice *usb_dev;
@@ -346,14 +347,14 @@ void start_slot_stream_locked(UvcCamSlot &slot, uint8_t frame_index) noexcept {
     slot.active_frame_bytes = f.frame_bytes;
     slot.active_half_res = f.half_res;
     slot.framer.reset();
-    slot.ae_awb.reset(1763u);
+    slot.ae_awb.reset(slot.frame_lines);
     slot.last_csi_seq = 0ULL;
     slot.last_frame_us = 0ULL;
     if (!ensure_slot_buffers_locked(slot)) {
         vlog("[pectin:uvc] CAM%u: failed to allocate YUY2/chunk streaming buffers\n", slot.cam_port);
         return;
     }
-    /* IMX219 mode 1 = 1280x720@30 (1:1 for 720p, 2x2 half-res for 360p) */
+    /* Mode 1 = 1280x720@30 (1:1 for 720p, 2x2 half-res for 360p) */
     if (slot.csi_capture_ready && !slot.csi_streaming) {
         slot.csi_streaming = pectin::cam::start_capture(slot.cam_port, /*mode_idx=*/1u, false);
         vlog("[pectin:uvc] CAM%u: VS_COMMIT %ux%u@30 YUY2 -> CSI capture=%u\n",
@@ -420,7 +421,7 @@ void produce_next_yuy2_frame(UvcCamSlot &slot) noexcept {
         slot.last_frame_us = now_usec();
         if (ok_debayer) {
             slot.last_csi_seq = raw_seq;
-            if (stats.samples > 0u && slot.ae_awb.update(stats, 1763u, do_exp, do_gain)) {
+            if (stats.samples > 0u && slot.ae_awb.update(stats, slot.frame_lines, do_exp, do_gain)) {
                 new_exp = slot.ae_awb.exposure_lines;
                 new_gain = slot.ae_awb.gain_x256;
             }
@@ -747,7 +748,7 @@ IOReturn hc_io_gated(AppleUSBHostController *, AppleUSBHostRequest *req) noexcep
     uint64_t written = 0u;
     if (res == Ep0Result::Ok) {
         if (fx.exposure_changed) {
-            const uint32_t lines = uvc_exposure_100us_to_lines(fx.exposure_100us, 1763u);
+            const uint32_t lines = uvc_exposure_100us_to_lines(fx.exposure_100us, slot->frame_lines);
             (void)pectin::cam::set_exposure_lines(slot->cam_port, lines);
         }
         if (fx.gain_changed) {
@@ -1045,14 +1046,15 @@ bool register_bridge() noexcept {
         slot.cam_port = p;
         slot.usb_port_num = b->slot_count + 1u;
         slot.usb_addr = static_cast<uint16_t>(b->slot_count + 1u);
-        slot.csi_capture_ready = (st[p].sensor_id == SensorId::Imx219);
+        slot.csi_capture_ready = st[p].video_ready;
+        slot.frame_lines = st[p].video_lines;
         slot.lock = kpi_IOLockAlloc();
         if (!slot.lock) return false;
         const char *prod = (p == 0u) ? "Raspberry Pi Camera (CAM0)" : "Raspberry Pi Camera (CAM1)";
         const char *ser  = (p == 0u) ? "PI5-CAM0-CSI" : "PI5-CAM1-CSI";
         slot.uvc.init(p, prod, ser);
         slot.framer.reset();
-        slot.ae_awb.reset(1763u);
+        slot.ae_awb.reset(slot.frame_lines);
         ++b->slot_count;
     }
 
