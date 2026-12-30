@@ -18,6 +18,7 @@ struct White { uint16_t kelvin, red, blue; };
 struct ColorMatrix { uint16_t kelvin; int16_t value[9]; };
 
 struct Tuning {
+    const char *sensor;
     uint32_t black;         /* the value of black, of 65536 */
     uint32_t brightness;    /* the mean that the exposure aims for, of 65536 */
     uint32_t whites, matrices;
@@ -26,7 +27,7 @@ struct Tuning {
 };
 
 inline constexpr Tuning kOv5647Tuning = {
-    1024u, 13107u, 7u, 8u,
+    "OV5647", 1024u, 13107u, 7u, 8u,
     {{2500u, 4214u, 1844u}, {2803u, 3862u, 2092u}, {2914u, 3853u, 2100u}, {3605u, 3384u, 2560u}, {4540u, 3003u, 3086u}, {5699u, 2750u, 3534u}, {8625u, 2491u, 4101u}},
     {
         {2500u, {1748, -54, -670, -643, 1729, -62, -46, -1921, 2991}},
@@ -41,7 +42,7 @@ inline constexpr Tuning kOv5647Tuning = {
 };
 
 inline constexpr Tuning kImx219Tuning = {
-    4096u, 10486u, 7u, 8u,
+    "IMX219", 4096u, 10486u, 7u, 8u,
     {{2498u, 3813u, 1474u}, {2911u, 3556u, 1754u}, {2919u, 3423u, 1893u}, {3627u, 3132u, 2182u}, {4600u, 2490u, 2753u}, {5716u, 2340u, 2874u}, {8575u, 1774u, 3292u}},
     {
         {2498u, {1625, -184, -417, -621, 2083, -438, -201, -1733, 2957}},

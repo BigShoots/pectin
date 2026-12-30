@@ -33,9 +33,10 @@ constexpr uint64_t kPatienceUs = 100000u;   /* three pictures */
 constexpr uint32_t kReferenceWords = 8u;    /* OSAsyncReference64 */
 constexpr const char *kHostEntitlement = "com.apple.private.cmio.extension.configuration";
 
-constexpr Identity kIdentity[kNumCamPorts] = {
-    {"Raspberry Pi Camera (CAM0)", "562E3416-A2C1-40BB-945E-EE025C376693", "A386C565-9AA0-47BB-8E99-56EF96016C3D"},
-    {"Raspberry Pi Camera (CAM1)", "95526BB9-5034-4704-9A13-6129A335EE16", "B92C1928-6EDF-423E-9DC6-17B58D70FE4C"},
+struct Ids { const char *device, *stream; };
+constexpr Ids kIds[kNumCamPorts] = {
+    {"562E3416-A2C1-40BB-945E-EE025C376693", "A386C565-9AA0-47BB-8E99-56EF96016C3D"},
+    {"95526BB9-5034-4704-9A13-6129A335EE16", "B92C1928-6EDF-423E-9DC6-17B58D70FE4C"},
 };
 
 struct Memory {
@@ -85,6 +86,7 @@ struct Camera {
     uint32_t sent, dropped, returned;
 
     const Tuning *tuning;
+    Name name;
     hevc::service::Camera *processor;
     uint32_t pictures;          /* from here on only for the picture thread */
     Measurement measured;
@@ -223,7 +225,7 @@ IOReturn property(Camera &camera, uint32_t call, IOExternalMethodArguments &args
     const Address at{static_cast<uint32_t>(args.scalarInput[0]), static_cast<uint32_t>(args.scalarInput[1]),
                      static_cast<uint32_t>(args.scalarInput[2]), static_cast<uint32_t>(args.scalarInput[3])};
     Value value;
-    const bool known = read_property(kIdentity[camera.port], at, value);
+    const bool known = read_property({camera.name.text, kIds[camera.port].device, kIds[camera.port].stream}, at, value);
     if (call == kHasProperty) args.scalarOutput[0] = known;
     else if (call == kIsSettable) args.scalarOutput[0] = 0u;
     else {
@@ -404,6 +406,7 @@ bool publish_camera(uint32_t port, uint16_t lines, const Tuning *tuning) noexcep
     camera->port = port;
     camera->lines = lines;
     camera->tuning = tuning;
+    camera->name.set(tuning->sensor, port);
     camera->lock = kpi_IOLockAlloc();
     if (!camera->lock) return false;
     if (!camera->to_host.allocate(sizeof(Queue)) || !camera->from_host.allocate(sizeof(Queue))) return false;
@@ -424,6 +427,7 @@ bool publish_camera(uint32_t port, uint16_t lines, const Tuning *tuning) noexcep
     cameras[port] = camera;
     if (!kpi_IOService_attach(node, parent) || !kpi_IOService_start(node, parent)) return false;
     kpi_IOService_registerService(node, 0u);
+    vlog("[pectin:camera] %s is ready\n", camera->name.text);
     return true;
 }
 

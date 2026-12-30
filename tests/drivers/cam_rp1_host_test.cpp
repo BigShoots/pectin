@@ -696,6 +696,11 @@ void test_video_properties() {
     padded.count = 0u;
     padded.add("abc");
     assert(padded.count == 12u && padded.bytes[4] == 3u && padded.bytes[10] == 'c' && padded.bytes[11] == 0u);
+    Name shown;
+    shown.set(kOv5647Tuning.sensor, 1u);
+    assert(!strcmp(shown.text, "Raspberry Pi Camera (OV5647, CAM1)"));
+    shown.set("a name that is longer than any sensor has", 1u);
+    assert(strlen(shown.text) == sizeof shown.text - 1u);
     assert(read(kDevice, "uid ") && value.count == 44u && read(kStream, "suid") && value.count == 44u);
 
     assert(read(kStream, "pfta") && value.count == 48u && !memcmp(value.bytes, &kFormat, 48u));

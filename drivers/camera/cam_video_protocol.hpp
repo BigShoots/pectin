@@ -79,6 +79,26 @@ inline void copy_bytes(void *to, const void *from, size_t bytes) noexcept {
 /* The host makes NSUUIDs of the two IDs, so they have to be UUIDs. */
 struct Identity { const char *name, *device, *stream; };
 
+/* A sensor says which chip it is, but not which module it is on. The port tells two of them apart. */
+struct Name {
+    char text[40];
+
+    void set(const char *sensor, uint32_t port) noexcept {
+        uint32_t at = 0u;
+        const auto add = [&](const char *part) noexcept {
+            while (*part && at + 1u < sizeof text) text[at++] = *part++;
+            text[at] = 0;
+        };
+        const char digit[] = {static_cast<char>('0' + port), 0};
+        add("Raspberry Pi Camera (");
+        add(sensor);
+        add(", CAM");
+        add(digit);
+        add(")");
+    }
+};
+static_assert(8u + sizeof(Name::text) <= sizeof(Format)); /* fits into a Value */
+
 struct Address { uint32_t object, selector, scope, element; };
 
 /* A property's value as the host expects it. */
