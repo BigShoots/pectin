@@ -45,7 +45,8 @@ inline constexpr IOReturn kIOReturnNotFound        = static_cast<IOReturn>(0xe00
 inline constexpr IODirection  kIODirectionIn            = 0x1u;
 inline constexpr IODirection  kIODirectionOut           = 0x2u;
 inline constexpr IODirection  kIODirectionInOut         = 0x3u;
-inline constexpr IOOptionBits kIOMemoryKernelUserShared = 0x00000100u;
+inline constexpr IOOptionBits kIOMapInhibitCache        = 0x00000100u; /* IOTypes.h: uncached, writes must be aligned */
+inline constexpr IOOptionBits kIOMemoryKernelUserShared = 0x00010000u;
 
 inline constexpr size_t kHostPageSize = 16384u;  /* Apple ARM64 16 KiB pages */
 

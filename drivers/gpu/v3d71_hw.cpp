@@ -694,7 +694,7 @@ IOBufferMemoryDescriptor *alloc_bo_memory(size_t req_size, void **out_kv) noexce
     if (req_size == 0u || req_size > kMaxBoBytes) return nullptr;
     const size_t size = (req_size + kHostPageSize - 1u) & ~(kHostPageSize - 1u);
     auto *mem = kpi_IOBufferMemoryDescriptor_withOptions(
-        kIOMemoryKernelUserShared | kIODirectionInOut, size, kHostPageSize);
+        kIOMapInhibitCache | kIODirectionInOut, size, kHostPageSize);
     if (!mem) return nullptr;
     auto *md = reinterpret_cast<IOMemoryDescriptor *>(mem);
     if (kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess) {
