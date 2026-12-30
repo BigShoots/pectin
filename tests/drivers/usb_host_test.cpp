@@ -1623,6 +1623,20 @@ void test_suspend() {
     assert(rig.host.take_change() && !rig.host.take_wake() && !rig.host.resume());
 }
 
+// macOS gave up on a device and turned the port off. The next one still counts.
+void test_replaced() {
+    Rig rig;
+    Gadget g{.speed = Speed::full}, next{.speed = Speed::high};
+    rig.connect(g);
+    rig.host.disable();
+    rig.run(100);
+    assert(rig.host.port().connected && !rig.host.port().enabled && !rig.host.take_change());
+    rig.bus.unplug();
+    rig.run(100);
+    assert(rig.host.take_change() && !rig.host.port().connected);
+    rig.connect(next);
+}
+
 void test_time() {
     for (auto speed : {Speed::full, Speed::high}) {
         Rig rig;
@@ -1675,6 +1689,7 @@ int main() {
     test_isochronous_trouble();
     test_split_isochronous();
     test_suspend();
+    test_replaced();
     test_time();
     std::puts("USB host controller: ok");
 }
