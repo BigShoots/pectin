@@ -2,9 +2,9 @@
 /* RP1 CSI-2 camera ports on Raspberry Pi 5.
  * pectin_cam selects the startup behavior:
  *   0  Leave both camera ports untouched.
- *   1  Probe both ports and register detected cameras with UVC (default).
- *   2  Probe and run a capture self-test without registering UVC.
- *   3  Run the capture self-test before registering UVC.
+ *   1  Probe both ports and offer detected cameras to macOS (default).
+ *   2  Probe and run a capture self-test without offering cameras.
+ *   3  Run the capture self-test before offering cameras.
  */
 
 #include <stddef.h>
@@ -20,7 +20,7 @@ struct CamPortStatus {
     bool streaming;
     bool mono;
     bool vcm_present;
-    bool video_ready;      /* the sensor has a 1280x720@30 mode for UVC */
+    bool video_ready;      /* the sensor has a 1280x720@30 mode for macOS */
     uint16_t video_lines;  /* frame length of that mode, the limit for the exposure */
     SensorId sensor_id;
     uint16_t raw_chip_id;

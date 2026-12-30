@@ -1,8 +1,8 @@
 #pragma once
 /* Raspberry Pi 5 (RP1) MIPI CSI-2 Camera register definitions,
  * Synopsys DesignWare I2C polling master, Synopsys D-PHY hsfreqrange & test-bus
- * programming, multi-sensor auto-probe dispatch (IMX219, OV5647, IMX708 + DW9807,
- * IMX477, IMX296), and integer-only Bayer RGGB10 -> NV12 debayer engine.
+ * programming, and multi-sensor auto-probe dispatch (IMX219, OV5647, IMX708 + DW9807,
+ * IMX477, IMX296).
  *
  * Pure freestanding C++20 header with ZERO kernelcache dependencies so identical
  * code compiles in both the ARM64 macOS 27.2.1 kext (-mgeneral-regs-only) and
@@ -1088,78 +1088,6 @@ inline I2cStatus ov5647_set_stream(Sensor &sensor, bool on) noexcept {
     if (st == I2cStatus::Ok) st = set(kOv5647RegFrameOff, on ? 0u : 0x0fu);
     if (st == I2cStatus::Ok) st = set(kOv5647RegStandby, on ? 1u : 0u);
     return st;
-}
-
-/* =========================================================================
- * 8. Fast Integer-Only Bayer RGGB10 -> NV12 (4:2:0)
- *    Safe inside ARM64 kernel (-mgeneral-regs-only, zero FP/NEON registers).
- * ========================================================================= */
-inline constexpr uint8_t clamp_u8(int32_t v) noexcept {
-    return (v < 0) ? 0u : ((v > 255) ? 255u : static_cast<uint8_t>(v));
-}
-
-/* BT.601 studio-range RGB8 -> Y, U, V (integer fixed-point, exact +/-1 LSB). */
-inline constexpr void rgb8_to_bt601(uint8_t r, uint8_t g, uint8_t b,
-                                    uint8_t &y, uint8_t &u, uint8_t &v) noexcept {
-    const int32_t ri = r, gi = g, bi = b;
-    y = clamp_u8((( 66 * ri + 129 * gi +  25 * bi + 128) >> 8) + 16);
-    u = clamp_u8(((-38 * ri -  74 * gi + 112 * bi + 128) >> 8) + 128);
-    v = clamp_u8(((112 * ri -  94 * gi -  18 * bi + 128) >> 8) + 128);
-}
-
-/* Unpack a single MIPI CSI-2 RAW10 packed row (5 bytes -> 4 pixels) into 8-bit top bits.
- * For 10-bit CSI-2 packed format, bytes 0..3 hold the MSBs [9:2] of pixels 0..3 directly,
- * and byte 4 holds the 2 LSBs of each pixel — reading MSBs gives zero-cost 8-bit Bayer! */
-inline uint8_t raw10_packed_pixel_msb8(const uint8_t *row, uint32_t x) noexcept {
-    const uint32_t group = x >> 2;
-    const uint32_t lane = x & 3u;
-    return row[group * 5u + lane];
-}
-
-/* Full-resolution 2x2-quad RGGB10-packed -> NV12 (Y plane + interleaved UV 4:2:0 plane).
- * Output: src_w x src_h NV12 (Y plane: dst_y_stride * src_h, UV plane: dst_uv_stride * (src_h/2)). */
-inline bool debayer_rggb10_packed_to_nv12(const uint8_t *src, uint32_t src_stride,
-                                          uint32_t src_w, uint32_t src_h,
-                                          uint8_t *dst_y, uint32_t dst_y_stride,
-                                          uint8_t *dst_uv, uint32_t dst_uv_stride) noexcept {
-    if (!src || !dst_y || !dst_uv || (src_w & 3u) != 0u || (src_h & 1u) != 0u ||
-        src_w < 4u || src_h < 2u || dst_y_stride < src_w || dst_uv_stride < src_w) {
-        return false;
-    }
-    for (uint32_t y = 0; y < src_h; y += 2u) {
-        const uint8_t *r0 = src + y * src_stride;
-        const uint8_t *r1 = src + (y + 1u) * src_stride;
-        uint8_t *oy0 = dst_y + y * dst_y_stride;
-        uint8_t *oy1 = dst_y + (y + 1u) * dst_y_stride;
-        uint8_t *ouv = dst_uv + (y >> 1) * dst_uv_stride;
-
-        for (uint32_t x = 0; x < src_w; x += 4u) {
-            const uint32_t grp = (x >> 2) * 5u;
-            /* Two adjacent 2x2 RGGB quads per 5-byte group */
-            for (uint32_t q = 0; q < 2u; ++q) {
-                const uint32_t px = x + q * 2u;
-                const uint8_t r  = r0[grp + q * 2u + 0u];
-                const uint8_t gr = r0[grp + q * 2u + 1u];
-                const uint8_t gb = r1[grp + q * 2u + 0u];
-                const uint8_t b  = r1[grp + q * 2u + 1u];
-                const uint8_t g_avg = static_cast<uint8_t>((static_cast<uint32_t>(gr) + gb) >> 1);
-
-                uint8_t y00, u0, v0, y01, u1, v1, y10, u2, v2, y11, u3, v3;
-                rgb8_to_bt601(r, g_avg, b, y00, u0, v0);
-                rgb8_to_bt601(r, gr,    b, y01, u1, v1);
-                rgb8_to_bt601(r, gb,    b, y10, u2, v2);
-                rgb8_to_bt601(r, g_avg, b, y11, u3, v3);
-
-                oy0[px + 0u] = y00;
-                oy0[px + 1u] = y01;
-                oy1[px + 0u] = y10;
-                oy1[px + 1u] = y11;
-                ouv[px + 0u] = static_cast<uint8_t>((static_cast<uint32_t>(u0) + u1 + u2 + u3) >> 2);
-                ouv[px + 1u] = static_cast<uint8_t>((static_cast<uint32_t>(v0) + v1 + v2 + v3) >> 2);
-            }
-        }
-    }
-    return true;
 }
 
 }  // namespace pectin::cam

@@ -11,7 +11,7 @@
  */
 
 #include "cam_rp1_csi.hpp"
-#include "cam_uvc_bridge.hpp"
+#include "cam_service.hpp"
 #include "rp1_msi.hpp"
 
 #include "rp1.hpp"
@@ -45,7 +45,7 @@ using KextI2c = DwI2cMaster<MmioBusAdapter, void (*)(uint32_t) noexcept>;
 /* Extensible per-sensor operation hooks */
 struct CamSensorOps {
     SensorId id;
-    const CamModeSpec *video_mode; /* 1280x720@30 for UVC, null while the mode is missing */
+    const CamModeSpec *video_mode; /* 1280x720@30 for macOS, null while the mode is missing */
     I2cStatus (*init_mode)(KextI2c &i2c, uint32_t mode_idx, bool test_pattern,
                            CamModeSpec &out_mode) noexcept;
     I2cStatus (*set_stream)(KextI2c &i2c, bool on) noexcept;
@@ -600,7 +600,7 @@ void camera_probe_thread(void *arg) noexcept {
     }
 
     if (s->boot_mode >= 1u) {
-        (void)pectin::cam::uvc::register_bridge();
+        video::publish();
     }
 }
 

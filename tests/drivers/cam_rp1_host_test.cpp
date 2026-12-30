@@ -6,11 +6,14 @@
  *       and IMX219 mode register sequences + exposure/gain math
  *   (c) RP1 Synopsys D-PHY hsfreqrange lookup across all 5 sensors, test-bus 0x44
  *       transaction, LP-11 sequencing, and CSI-2 64-bit RP1 DMA address latching
- *   (d) Integer-only Bayer RGGB10 packed -> YUY2 & NV12 debayer accuracy on synthetic patterns
+ *   (d) Conversion of packed RGGB10 to 2vuy video
+ *   (e) Automatic exposure and white balance
+ *   (f) Properties, formats and buffer queues for macOS's camera service
  */
 
 #include "../../drivers/camera/cam_rp1_regs.hpp"
-#include "../../drivers/camera/cam_uvc_proto.hpp"
+#include "../../drivers/camera/cam_picture.hpp"
+#include "../../drivers/camera/cam_video_protocol.hpp"
 
 #include <assert.h>
 #include <stdio.h>
@@ -23,7 +26,6 @@
 namespace {
 
 using namespace pectin::cam;
-using namespace pectin::cam::uvc;
 
 void noop_delay_us(uint32_t) noexcept {}
 
@@ -503,7 +505,7 @@ void test_dphy_and_csi2() {
 }
 
 /* =========================================================================
- * Test (d): Bayer RGGB10 packed -> YUY2 and NV12 debayer correctness
+ * Test (d): Conversion of packed RGGB10 to 2vuy video at half size
  * ========================================================================= */
 void fill_rggb10_packed_patch(std::vector<uint8_t> &raw, uint32_t stride,
                               uint32_t w, uint32_t h,
@@ -549,9 +551,8 @@ void test_bayer_debayer() {
     const uint32_t src_w = 16u, src_h = 8u;
     const uint32_t src_stride = compute_csi_packed_stride(src_w, 10u);
     std::vector<uint8_t> raw;
-    std::vector<uint8_t> yuy2((src_w / 2u) * 2u * (src_h / 2u), 0u);
-    std::vector<uint8_t> nv12_y(src_w * src_h, 0u);
-    std::vector<uint8_t> nv12_uv(src_w * (src_h / 2u), 0u);
+    std::vector<uint8_t> video((src_w / 2u) * 2u * (src_h / 2u), 0u);
+    const Balance unity{256u, 256u};
 
     for (const auto &c : cases) {
         fill_rggb10_packed_patch(raw, src_stride, src_w, src_h, c.r, c.g, c.b);
@@ -559,290 +560,58 @@ void test_bayer_debayer() {
         rgb8_to_bt601(c.r, c.g, c.b, exp_y, exp_u, exp_v);
 
         IspStats stats{};
-        assert(debayer_rggb10_packed_half_to_yuy2_isp(raw.data(), src_stride, src_w, src_h, yuy2.data(),
-                                                      (src_w / 2u) * 2u, 256u, 256u, 0, stats));
-        for (size_t i = 0; i < yuy2.size(); i += 4u) {
-            assert(yuy2[i + 0u] == exp_y);
-            assert(yuy2[i + 1u] == exp_u);
-            assert(yuy2[i + 2u] == exp_y);
-            assert(yuy2[i + 3u] == exp_v);
-        }
-
-        assert(debayer_rggb10_packed_to_nv12(raw.data(), src_stride, src_w, src_h,
-                                             nv12_y.data(), src_w, nv12_uv.data(), src_w));
-        for (uint8_t yv : nv12_y) assert(yv == exp_y);
-        for (size_t i = 0; i < nv12_uv.size(); i += 2u) {
-            assert(nv12_uv[i + 0u] == exp_u);
-            assert(nv12_uv[i + 1u] == exp_v);
+        assert(convert_half({raw.data(), src_stride, src_w, src_h}, unity, video.data(), src_w, stats));
+        for (size_t i = 0; i < video.size(); i += 4u) {
+            assert(video[i + 0u] == exp_u);
+            assert(video[i + 1u] == exp_y);
+            assert(video[i + 2u] == exp_v);
+            assert(video[i + 3u] == exp_y);
         }
     }
 
     /* Invalid geometry / null pointer guards */
     IspStats none{};
-    assert(!debayer_rggb10_packed_half_to_yuy2_isp(nullptr, src_stride, src_w, src_h, yuy2.data(), src_w,
-                                                   256u, 256u, 0, none));
-    assert(!debayer_rggb10_packed_half_to_yuy2_isp(raw.data(), src_stride, 6u, src_h, yuy2.data(), src_w,
-                                                   256u, 256u, 0, none));
-    assert(!debayer_rggb10_packed_to_nv12(raw.data(), src_stride, src_w, 3u,
-                                          nv12_y.data(), src_w, nv12_uv.data(), src_w));
+    assert(!convert_half({nullptr, src_stride, src_w, src_h}, unity, video.data(), src_w, none));
+    assert(!convert_half({raw.data(), src_stride, 6u, src_h}, unity, video.data(), src_w, none));
+    assert(!convert_full({raw.data(), src_stride, src_w, 3u}, unity, video.data(), src_w * 2u, none));
+    assert(!convert_full({raw.data(), src_stride, src_w, src_h}, unity, video.data(), src_w, none));
     printf("[PASS] test_bayer_debayer\n");
 }
 
 /* =========================================================================
- * Test (e): UVC 1.1 Descriptor Tree Integrity & Length Walking
+ * Test (e): Conversion at full size, automatic exposure and white balance
  * ========================================================================= */
-void test_uvc_descriptors() {
-    UvcDeviceState cam0{}, cam1{};
-    cam0.init(0u, "Raspberry Pi Camera (CAM0)", "PI5-CAM0-CSI");
-    cam1.init(1u, "Raspberry Pi Camera (CAM1)", "PI5-CAM1-CSI");
-
-    /* Device descriptor checks (18 B, USB 2.0, 0xEF/0x02/0x01 IAD, PID 0xC001 / 0xC002) */
-    assert(cam0.desc.device[0] == 18u && cam0.desc.device[1] == kUsbDescDevice);
-    assert(cam0.desc.device[4] == 0xEFu && cam0.desc.device[5] == 0x02u && cam0.desc.device[6] == 0x01u);
-    assert(cam0.desc.device[8] == 0x8Au && cam0.desc.device[9] == 0x2Eu);
-    assert(cam0.desc.device[10] == 0x01u && cam0.desc.device[11] == 0xC0u);
-    assert(cam1.desc.device[10] == 0x02u && cam1.desc.device[11] == 0xC0u);
-
-    /* Device Qualifier descriptor (10 B) */
-    assert(cam0.desc.qualifier[0] == 10u && cam0.desc.qualifier[1] == kUsbDescDeviceQualifier);
-
-    /* Walk EVERY descriptor in the 201-byte Config tree and verify lengths sum cleanly */
-    const uint8_t *cfg = cam0.desc.config;
-    const uint16_t wTotalLength = static_cast<uint16_t>(cfg[2] | (cfg[3] << 8));
-    assert(wTotalLength == kUvcConfigTotalLen);
-    assert(kUvcConfigTotalLen == 201u);
-
-    uint32_t off = 0u;
-    uint32_t desc_count = 0u;
-    bool saw_iad = false, saw_vc_hdr = false, saw_vs_hdr = false, saw_bulk_ep = false;
-    uint32_t vs_frames = 0u;
-    while (off < kUvcConfigTotalLen) {
-        const uint8_t len = cfg[off];
-        const uint8_t dtype = cfg[off + 1u];
-        assert(len >= 2u);
-        assert(off + len <= kUvcConfigTotalLen);
-        if (dtype == kUsbDescIad) {
-            assert(len == 8u && cfg[off + 2u] == 0u && cfg[off + 3u] == 2u);
-            assert(cfg[off + 4u] == 0x0Eu && cfg[off + 5u] == 0x03u);
-            saw_iad = true;
-        } else if (dtype == kUsbDescCsInterface && cfg[off + 2u] == 0x01u && len == 13u) {
-            const uint16_t vc_tot = static_cast<uint16_t>(cfg[off + 5u] | (cfg[off + 6u] << 8));
-            assert(vc_tot == kUvcVcTotalLen);
-            saw_vc_hdr = true;
-        } else if (dtype == kUsbDescCsInterface && cfg[off + 2u] == 0x01u && len == 14u) {
-            const uint16_t vs_tot = static_cast<uint16_t>(cfg[off + 4u] | (cfg[off + 5u] << 8));
-            assert(vs_tot == kUvcVsTotalLen);
-            assert(cfg[off + 6u] == kUvcBulkInEpAddr);
-            saw_vs_hdr = true;
-        } else if (dtype == kUsbDescCsInterface && cfg[off + 2u] == 0x05u && len == 30u) {
-            const uint16_t fw = static_cast<uint16_t>(cfg[off + 5u] | (cfg[off + 6u] << 8));
-            const uint16_t fh = static_cast<uint16_t>(cfg[off + 7u] | (cfg[off + 8u] << 8));
-            if (vs_frames == 0u) assert(fw == 1280u && fh == 720u);
-            if (vs_frames == 1u) assert(fw == 640u && fh == 360u);
-            ++vs_frames;
-        } else if (dtype == kUsbDescEndpoint) {
-            assert(len == 7u && cfg[off + 2u] == kUvcBulkInEpAddr && cfg[off + 3u] == 0x02u);
-            const uint16_t mps = static_cast<uint16_t>(cfg[off + 4u] | (cfg[off + 5u] << 8));
-            assert(mps == 512u);
-            saw_bulk_ep = true;
-        }
-        off += len;
-        ++desc_count;
-    }
-    assert(off == kUvcConfigTotalLen);
-    assert(saw_iad && saw_vc_hdr && saw_vs_hdr && saw_bulk_ep && vs_frames == 2u);
-    assert(desc_count == 14u);
-
-    /* String descriptor UTF-16LE encoding */
-    uint8_t sbuf[64]{};
-    const uint32_t slen = build_usb_string_desc("PI5", sbuf, sizeof(sbuf));
-    assert(slen == 8u && sbuf[0] == 8u && sbuf[1] == kUsbDescString);
-    assert(sbuf[2] == 'P' && sbuf[3] == 0u && sbuf[4] == 'I' && sbuf[5] == 0u && sbuf[6] == '5' && sbuf[7] == 0u);
-    printf("[PASS] test_uvc_descriptors (%u descriptors, %uB config)\n", desc_count, kUvcConfigTotalLen);
-}
-
-/* =========================================================================
- * Test (f): UVC 1.1 EP0 Control State Machine (Standard + VS_PROBE/COMMIT + VC)
- * ========================================================================= */
-void test_uvc_ep0_state_machine() {
-    UvcDeviceState dev{};
-    dev.init(0u, "Raspberry Pi Camera (CAM0)", "PI5-CAM0-CSI");
-    uint8_t buf[256]{};
-    uint32_t out_len = 0u;
-    UvcControlSideEffects fx{};
-
-    /* 1. GET_DESCRIPTOR Device & Config & Strings 0..3 */
-    UsbSetupPacket get_dev{0x80u, kUsbReqGetDescriptor, static_cast<uint16_t>(kUsbDescDevice << 8), 0u, 18u};
-    assert(dev.handle_ep0(get_dev, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 18u);
-    assert(buf[0] == 18u && buf[4] == 0xEFu);
-
-    UsbSetupPacket get_cfg{0x80u, kUsbReqGetDescriptor, static_cast<uint16_t>(kUsbDescConfiguration << 8), 0u, 255u};
-    assert(dev.handle_ep0(get_cfg, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == kUvcConfigTotalLen);
-
-    for (uint8_t idx = 0u; idx <= 3u; ++idx) {
-        UsbSetupPacket gs{0x80u, kUsbReqGetDescriptor, static_cast<uint16_t>((kUsbDescString << 8) | idx), 0x0409u, 64u};
-        assert(dev.handle_ep0(gs, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len >= 4u);
-        assert(buf[0] == out_len && buf[1] == kUsbDescString);
-    }
-
-    /* 2. SET_CONFIGURATION(1) + GET_CONFIGURATION */
-    UsbSetupPacket set_cfg{0x00u, kUsbReqSetConfiguration, 1u, 0u, 0u};
-    assert(dev.handle_ep0(set_cfg, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && dev.configuration == 1u);
-    UsbSetupPacket get_cfg_val{0x80u, kUsbReqGetConfiguration, 0u, 0u, 1u};
-    assert(dev.handle_ep0(get_cfg_val, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 1u && buf[0] == 1u);
-
-    /* 3. VS_PROBE GET_LEN / GET_INFO / GET_DEF / SET_CUR(frame 2) / GET_CUR */
-    UsbSetupPacket vs_len{0xA1u, kUvcGetLen, static_cast<uint16_t>(kUvcVsProbeCtrl << 8), 1u, 2u};
-    assert(dev.handle_ep0(vs_len, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 2u);
-    assert(buf[0] == 26u && buf[1] == 0u);
-
-    UsbSetupPacket vs_info{0xA1u, kUvcGetInfo, static_cast<uint16_t>(kUvcVsProbeCtrl << 8), 1u, 1u};
-    assert(dev.handle_ep0(vs_info, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 1u && buf[0] == 0x03u);
-
-    UvcStreamingControl req_ctrl{};
-    req_ctrl.bFormatIndex = 1u;
-    req_ctrl.bFrameIndex = 2u; /* 640x360 */
-    req_ctrl.dwFrameInterval = kUvcDefaultInterval;
-    std::memcpy(buf, &req_ctrl, sizeof(req_ctrl));
-    UsbSetupPacket vs_probe_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcVsProbeCtrl << 8), 1u, 26u};
-    assert(dev.handle_ep0(vs_probe_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && !fx.commit_changed);
-
-    UsbSetupPacket vs_probe_get{0xA1u, kUvcGetCur, static_cast<uint16_t>(kUvcVsProbeCtrl << 8), 1u, 26u};
-    assert(dev.handle_ep0(vs_probe_get, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 26u);
-    UvcStreamingControl got_ctrl{};
-    std::memcpy(&got_ctrl, buf, sizeof(got_ctrl));
-    assert(got_ctrl.bFrameIndex == 2u && got_ctrl.dwMaxVideoFrameSize == 640u * 360u * 2u);
-
-    /* 4. VS_COMMIT SET_CUR triggers commit_changed side effect */
-    req_ctrl.bFrameIndex = 1u; /* 1280x720 */
-    std::memcpy(buf, &req_ctrl, sizeof(req_ctrl));
-    UsbSetupPacket vs_commit_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcVsCommitCtrl << 8), 1u, 26u};
-    assert(dev.handle_ep0(vs_commit_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok);
-    assert(fx.commit_changed && fx.committed_frame_index == 1u && dev.committed);
-
-    /* 5. VideoControl: CT_AE_MODE, CT_EXPOSURE_TIME_ABSOLUTE, PU_BRIGHTNESS, PU_GAIN */
-    buf[0] = 0x01u; /* Manual AE */
-    UsbSetupPacket ae_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcCtAeModeCtrl << 8),
-                          static_cast<uint16_t>(kUvcEntityCameraTerm << 8), 1u};
-    assert(dev.handle_ep0(ae_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok);
-    assert(fx.ae_mode_changed && !fx.ae_auto);
-
-    const uint32_t exp_val = 250u;
-    std::memcpy(buf, &exp_val, 4u);
-    UsbSetupPacket exp_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcCtExposureAbsCtrl << 8),
-                           static_cast<uint16_t>(kUvcEntityCameraTerm << 8), 4u};
-    assert(dev.handle_ep0(exp_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok);
-    assert(fx.exposure_changed && fx.exposure_100us == 250u);
-
-    const int16_t bright = 24;
-    std::memcpy(buf, &bright, 2u);
-    UsbSetupPacket br_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcPuBrightnessCtrl << 8),
-                          static_cast<uint16_t>(kUvcEntityProcUnit << 8), 2u};
-    assert(dev.handle_ep0(br_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && dev.brightness == 24);
-
-    const uint16_t gain = 400u;
-    std::memcpy(buf, &gain, 2u);
-    UsbSetupPacket gn_set{0x21u, kUvcSetCur, static_cast<uint16_t>(kUvcPuGainCtrl << 8),
-                          static_cast<uint16_t>(kUvcEntityProcUnit << 8), 2u};
-    assert(dev.handle_ep0(gn_set, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok);
-    assert(fx.gain_changed && fx.gain_x100 == 400u);
-
-    /* 6. Invalid control -> Stall + non-zero VC_REQUEST_ERROR_CODE_CONTROL */
-    UsbSetupPacket bogus{0xA1u, kUvcGetCur, static_cast<uint16_t>(0x3Fu << 8),
-                         static_cast<uint16_t>(kUvcEntityProcUnit << 8), 2u};
-    assert(dev.handle_ep0(bogus, buf, sizeof(buf), out_len, fx) == Ep0Result::Stall);
-    assert(dev.last_error_code != 0u);
-    UsbSetupPacket err_get{0xA1u, kUvcGetCur, static_cast<uint16_t>(kUvcVcReqErrorCodeCtrl << 8), 0u, 1u};
-    assert(dev.handle_ep0(err_get, buf, sizeof(buf), out_len, fx) == Ep0Result::Ok && out_len == 1u && buf[0] != 0u);
-    printf("[PASS] test_uvc_ep0_state_machine\n");
-}
-
-/* =========================================================================
- * Test (g): Bulk IN 12-Byte UVC Payload Framer & FID/EOF Toggling
- * ========================================================================= */
-void test_uvc_payload_framer() {
-    UvcPayloadFramer framer{};
-    framer.reset();
-
-    const uint32_t frame_bytes = 640u * 360u * 2u; /* 460,800 B */
-    std::vector<uint8_t> src0(frame_bytes), src1(frame_bytes);
-    for (uint32_t i = 0; i < frame_bytes; ++i) {
-        src0[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xFFu);
-        src1[i] = static_cast<uint8_t>((i * 13u + 91u) & 0xFFu);
-    }
-
-    /* Stream Frame 0 in 64 KiB Bulk IN transfers and Frame 1 in odd 5120 B transfers */
-    const uint32_t xfer_sizes[2] = {65536u, 5120u};
-    const std::vector<uint8_t> *srcs[2] = {&src0, &src1};
-
-    for (uint32_t f = 0; f < 2u; ++f) {
-        std::vector<uint8_t> reassembled;
-        reassembled.reserve(frame_bytes);
-        std::vector<uint8_t> pkt(xfer_sizes[f], 0u);
-        const uint8_t expected_fid = static_cast<uint8_t>(f & 1u);
-        uint32_t chunks = 0u;
-        bool done = false;
-        while (!done) {
-            const uint32_t n = framer.fill_bulk_packet(
-                srcs[f]->data(), frame_bytes, pkt.data(), xfer_sizes[f],
-                0x12345678u + f * 800000u, static_cast<uint16_t>(100u + chunks), done);
-            assert(n > kUvcPayloadHdrLen && n <= xfer_sizes[f]);
-            assert(pkt[0] == kUvcPayloadHdrLen);
-            const uint8_t flags = pkt[1];
-            assert((flags & (kUvcHdrEoh | kUvcHdrPts | kUvcHdrScr)) == (kUvcHdrEoh | kUvcHdrPts | kUvcHdrScr));
-            assert((flags & kUvcHdrFid) == expected_fid);
-            if (done) {
-                assert((flags & kUvcHdrEof) != 0u);
-            } else {
-                assert((flags & kUvcHdrEof) == 0u);
-            }
-            reassembled.insert(reassembled.end(), pkt.begin() + kUvcPayloadHdrLen, pkt.begin() + n);
-            ++chunks;
-            assert(chunks < 200u);
-        }
-        assert(reassembled.size() == frame_bytes);
-        assert(reassembled == *srcs[f]);
-        assert(framer.frame_offset == 0u);
-        assert(framer.fid == ((f + 1u) & 1u)); /* FID flipped ONLY after EOF */
-    }
-    printf("[PASS] test_uvc_payload_framer (2 full frames, 64KiB & 5120B chunks, exact FID/EOF)\n");
-}
-
-/* =========================================================================
- * Test (h): 1:1 ISP Debayer (1280x720) + Mean-Luma AE & Gray-World AWB Stability
- * ========================================================================= */
-void test_uvc_isp_debayer_and_ae_awb() {
+void test_full_size_and_exposure() {
     const uint32_t w = 64u, h = 32u;
     const uint32_t stride = compute_csi_packed_stride(w, 10u);
     std::vector<uint8_t> raw;
-    std::vector<uint8_t> yuy2(w * h * 2u, 0u);
+    std::vector<uint8_t> video(w * h * 2u, 0u);
     IspStats stats{};
 
-    /* 1. Neutral mid-gray patch with unity gains and +16 brightness */
+    /* 1. A neutral gray stays neutral */
     fill_rggb10_packed_patch(raw, stride, w, h, 100u, 100u, 100u);
-    assert(debayer_rggb10_packed_to_yuy2_isp(raw.data(), stride, w, h, yuy2.data(), w * 2u,
-                                             256u, 256u, 16, stats));
+    const RawFrame frame{raw.data(), stride, w, h};
+    assert(convert_full(frame, {256u, 256u}, video.data(), w * 2u, stats));
     assert(stats.samples > 0u);
     assert(stats.mean_r == 100u && stats.mean_g == 100u && stats.mean_b == 100u);
-    /* Verify Y channel and mean_y reflect BT.601 +16 brightness offset */
     uint8_t exp_y, exp_u, exp_v;
     rgb8_to_bt601(100u, 100u, 100u, exp_y, exp_u, exp_v);
-    assert(stats.mean_y == static_cast<uint32_t>(exp_y + 16u));
-    assert(yuy2[0] == static_cast<uint8_t>(exp_y + 16u));
-    assert(yuy2[1] == exp_u && yuy2[3] == exp_v);
+    assert(stats.mean_y == exp_y);
+    for (size_t i = 0; i < video.size(); i += 4u)
+        assert(video[i] == exp_u && video[i + 1u] == exp_y && video[i + 2u] == exp_v && video[i + 3u] == exp_y);
 
-    /* The half-size picture gets the same colors and measures the same scene. */
+    /* The white balance turns a tinted gray into the same one. The half-size picture gets
+     * the same colors and measures the same scene. */
     fill_rggb10_packed_patch(raw, stride, w, h, 60u, 100u, 80u);
+    const RawFrame tinted{raw.data(), stride, w, h};
     IspStats half{};
     std::vector<uint8_t> small(w * h / 2u, 0u);
-    assert(debayer_rggb10_packed_to_yuy2_isp(raw.data(), stride, w, h, yuy2.data(), w * 2u,
-                                             427u, 320u, 16, stats));
-    assert(debayer_rggb10_packed_half_to_yuy2_isp(raw.data(), stride, w, h, small.data(), w,
-                                                  427u, 320u, 16, half));
+    assert(convert_full(tinted, {427u, 320u}, video.data(), w * 2u, stats));
+    assert(convert_half(tinted, {427u, 320u}, small.data(), w, half));
     assert(half.samples == stats.samples && half.mean_y == stats.mean_y);
     assert(half.mean_r == 60u && half.mean_g == 100u && half.mean_b == 80u);
-    for (size_t i = 0; i < small.size(); ++i) assert(small[i] == yuy2[i % 4u]);
-    assert(small[0] == static_cast<uint8_t>(exp_y + 16u) && small[1] == exp_u && small[3] == exp_v);
+    for (size_t i = 0; i < small.size(); ++i) assert(small[i] == video[i % 4u]);
+    assert(small[0] == exp_u && small[1] == exp_y && small[2] == exp_v);
 
     /* 2. AE dark scene -> ramps exposure up, then ramps gain up */
     AeAwbController ctrl{};
@@ -883,39 +652,9 @@ void test_uvc_isp_debayer_and_ae_awb() {
     }
     assert(ctrl.r_gain_x256 < 256u && ctrl.r_gain_x256 >= 128u);
     assert(ctrl.b_gain_x256 > 256u && ctrl.b_gain_x256 <= 640u);
-    printf("[PASS] test_uvc_isp_debayer_and_ae_awb (r_gain=%u b_gain=%u)\n",
+    printf("[PASS] test_full_size_and_exposure (r_gain=%u b_gain=%u)\n",
            ctrl.r_gain_x256, ctrl.b_gain_x256);
 }
-
-void test_uvc_next_picture() {
-    const uint32_t w = 64u, h = 32u;
-    const uint32_t stride = compute_csi_packed_stride(w, 10u);
-    std::vector<uint8_t> raw;
-    fill_rggb10_packed_patch(raw, stride, w, h, 60u, 100u, 80u);
-    const RawFrame live{raw.data(), stride, w, h}, missing{nullptr, 0u, 0u, 0u};
-    IspStats stats{};
-    for (const uint32_t scale : {1u, 2u}) {
-        const PictureFormat format{w / scale, h / scale, scale == 2u, 427u, 320u, 0};
-        std::vector<uint8_t> picture(format.width * format.height * 2u, 0u), bars(picture.size());
-        uint32_t shown = 0u;
-
-        /* Color bars until the first sensor frame */
-        assert(!next_picture(missing, format, picture.data(), false, shown, stats));
-        fill_yuy2_colorbars(bars.data(), format.width, format.height, 1u);
-        assert(shown == 1u && picture == bars);
-
-        /* A later gap, or a frame of another size, repeats the last picture */
-        assert(next_picture(live, format, picture.data(), false, shown, stats) && stats.samples > 0u);
-        assert(picture != bars);
-        const auto last = picture;
-        assert(!next_picture(missing, format, picture.data(), true, shown, stats));
-        assert(!next_picture({raw.data(), stride, w / 4u, h}, format, picture.data(), true, shown, stats));
-        assert(shown == 1u && picture == last);
-    }
-    printf("[PASS] test_uvc_next_picture\n");
-}
-
-}  // namespace
 
 /* The picture in the reader's hands must never be the next one to fill. */
 void test_frame_ring() {
@@ -940,17 +679,105 @@ void test_frame_ring() {
     printf("[PASS] test_frame_ring\n");
 }
 
+/* =========================================================================
+ * Test (f): What macOS's camera service asks for
+ * ========================================================================= */
+void test_video_properties() {
+    using namespace video;
+    const Identity camera{"CAM0", "562E3416-A2C1-40BB-945E-EE025C376693", "A386C565-9AA0-47BB-8E99-56EF96016C3D"};
+    Value value;
+    const auto read = [&](uint32_t object, const char (&selector)[5], const char (&scope)[5] = "glob", uint32_t element = 0u) {
+        return read_property(camera, 1u, {object, code(selector), code(scope), element}, value);
+    };
+    const auto is_object = [&](uint32_t id) { return value.count == 4u && !memcmp(value.bytes, &id, 4u); };
+
+    static_assert(kConnection == 0x43566964u && code("2vuy") == 0x32767579u);
+    assert(read(kDriver, "dev#") && is_object(kDevice));
+    assert(read(kDevice, "stm#", "inpt") && is_object(kStream));
+    assert(read(kDevice, "stm#", "outp") && value.count == 0u); /* must be empty, not missing */
+    assert(read(kDevice, "ctrl") && value.count == 0u);
+    assert(!read(kDevice, "stm#") && !read(kDevice, "zzzz") && !read(9u, "dev#") && !read(kDriver, "dev#", "glob", 1u));
+
+    /* As IOCFSerialize writes the string "CAM0" in binary form */
+    const uint8_t name[] = {0xd3, 0, 0, 0, 4, 0, 0, 0x89, 'C', 'A', 'M', '0'};
+    for (const uint32_t object : {kDevice, kStream}) /* the host aborts without either */
+        assert(read(object, "lnam") && value.count == sizeof name && !memcmp(value.bytes, name, sizeof name));
+    Value padded;
+    padded.count = 0u;
+    padded.add("abc");
+    assert(padded.count == 12u && padded.bytes[4] == 3u && padded.bytes[10] == 'c' && padded.bytes[11] == 0u);
+    assert(read(kDevice, "uid ") && value.count == 44u && read(kStream, "suid") && value.count == 44u);
+
+    assert(read(kStream, "pfta") && value.count == 96u && !memcmp(value.bytes, kFormat, 96u));
+    assert(read(kStream, "pft ") && value.count == 48u && !memcmp(value.bytes, &kFormat[1], 48u));
+    const double rate = 30.0;
+    assert(!memcmp(&kFormat[0].frame_rate, &rate, 8u));
+
+    /* A change names one of the formats exactly. */
+    struct { uint64_t qualifier, size; Format format; } change{0u, sizeof(Format), kFormat[1]};
+    static_assert(sizeof change == 64u);
+    uint32_t format = 7u;
+    assert(parse_format(&change, sizeof change, format) && format == 1u);
+    change.format.width = 800u;
+    assert(!parse_format(&change, sizeof change, format) && !parse_format(&change, 63u, format));
+    assert(!parse_format(nullptr, sizeof change, format));
+    change = {8u, sizeof(Format), kFormat[0]};
+    assert(!parse_format(&change, sizeof change, format));
+    assert(settable({kStream, code("pft "), code("glob"), 0u}) && !settable({kStream, code("pfta"), code("glob"), 0u}));
+    printf("[PASS] test_video_properties\n");
+}
+
+void test_video_buffers() {
+    using namespace video;
+    Queue to_host{}, from_host{};
+    Buffers buffers{};
+    buffers.to_host = &to_host;
+    buffers.from_host = &from_host;
+    buffers.reset();
+    const auto give_back = [&](uint32_t buffer) {
+        from_host.entry[from_host.tail].buffer = buffer;
+        from_host.tail = (from_host.tail + 1u) % Queue::kEntries;
+    };
+    /* Many rounds, so that both queues wrap around */
+    for (uint32_t round = 0; round < 23u; ++round) {
+        for (uint32_t i = 0; i < kPictures; ++i) {
+            const uint32_t buffer = buffers.free();
+            assert(buffer == i && buffers.send(buffer, 100u + i));
+            const auto &entry = to_host.entry[to_host.head];
+            assert(entry.buffer == i && entry.data_bytes == 100u + i && entry.control_bytes == kControlBytes);
+            to_host.head = (to_host.head + 1u) % Queue::kEntries;
+        }
+        /* The host holds everything: nothing may be overwritten. */
+        assert(buffers.free() == Buffers::kNone && buffers.reclaim() == 0u);
+        give_back(2u);
+        assert(buffers.reclaim() == 1u && buffers.free() == 2u);
+        give_back(0u);
+        give_back(3u);
+        give_back(1u);
+        assert(buffers.reclaim() == 3u && buffers.out == 0u && from_host.head == from_host.tail);
+    }
+    /* A host that reads nothing fills its queue, and one that writes nonsense changes nothing. */
+    buffers.reset();
+    for (uint32_t i = 0; i < kPictures; ++i) assert(buffers.send(i, 1u));
+    assert(!buffers.send(0u, 1u));
+    give_back(77u);
+    assert(buffers.reclaim() == 0u && buffers.free() == Buffers::kNone);
+    from_host.tail = 1000u;
+    assert(buffers.reclaim() == 0u);
+    printf("[PASS] test_video_buffers\n");
+}
+
+}  // namespace
+
 int main() {
     test_dw_i2c_framing();
     test_sensor_probe_and_imx219();
     test_dphy_and_csi2();
     test_bayer_debayer();
-    test_uvc_descriptors();
-    test_uvc_ep0_state_machine();
-    test_uvc_payload_framer();
-    test_uvc_isp_debayer_and_ae_awb();
-    test_uvc_next_picture();
+    test_full_size_and_exposure();
     test_frame_ring();
-    printf("[ALL PASS] RP1 CSI-2 + Option B Virtual UVC host unit tests (10/10) succeeded!\n");
+    test_video_properties();
+    test_video_buffers();
+    printf("[ALL PASS] RP1 CSI-2 camera host unit tests (8/8) succeeded!\n");
     return 0;
 }

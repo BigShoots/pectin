@@ -77,15 +77,12 @@
         "kSlotUsbReqSetStatus": [56, "__ZN17AppleUSBIORequest9setStatusEi"],
         "kSlotUsbReqSetBytesTransferred": [57, "__ZN17AppleUSBIORequest19setBytesTransferredEj"],
         "kSlotUsbReqSetTimeStamp": [58, "__ZN17AppleUSBIORequest12setTimeStampEy"],
-        "kSlotUsbReqGetDevice": [75, "__ZNK17AppleUSBIORequest9getDeviceEv"],
         "kSlotUsbReqGetPipe": [76, "__ZNK17AppleUSBIORequest7getPipeEv"]
       }
     },
     "__ZTV12AppleUSBVHCI": {
       "count": 396,
       "methods": {
-        "kSlotUsbHcCreateDevice": [297, "__ZN12AppleUSBVHCI12createDeviceE31tInternalUSBHostConnectionSpeedjj"],
-        "kSlotUsbHcDestroyDevice": [298, "__ZN12AppleUSBVHCI13destroyDeviceEP15IOUSBHostDevice"],
         "kSlotUsbHcCreatePipeGated": [322, "__ZN12AppleUSBVHCI15createPipeGatedEPN22AppleUSBHostController14CreatePipeArgsERP13IOUSBHostPipe"],
         "kSlotUsbHcIoGated": [323, "__ZN12AppleUSBVHCI7ioGatedEP19AppleUSBHostRequest"],
         "kSlotUsbHcAbortPipeGated": [324, "__ZN12AppleUSBVHCI14abortPipeGatedEP13IOUSBHostPipeiP9IOService"],

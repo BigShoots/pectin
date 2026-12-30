@@ -482,6 +482,7 @@ void kpi_IOUserClient_setAsyncReference64(uint64_t *asyncRef, void *port, uint64
 pectin::IOReturn kpi_IOUserClient_sendAsyncResult64WithOptions(uint64_t *asyncRef, pectin::IOReturn result,
                                                               uint64_t *args, uint32_t numArgs,
                                                               uint32_t options);
+void kpi_IOUserClient_releaseAsyncReference64(uint64_t *asyncRef);
 void kpi_ipc_port_release_send(void *port);
 void kpi_IOAccelerator_ctor(void *self, const pectin::OSMetaClass *mc);
 void kpi_IOGPU_ctor(void *self, const pectin::OSMetaClass *mc);
@@ -638,11 +639,9 @@ extern const pectin::OSMetaClass kpi_gMetaClass_IORTC;
 extern const pectin::OSMetaClass kpi_gMetaClass_IONVRAMController;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOPolledInterface;
 
-/* Registry planes and USB camera interfaces */
+/* Registry planes and service classes */
 const pectin::IORegistryPlane *kpi_IORegistryEntry_getPlane(const char *name);
 bool kpi_IORegistryEntry_attachToParent(void *self, void *parent, const pectin::IORegistryPlane *plane);
-extern const pectin::OSMetaClass kpi_gMetaClass_AppleUSBHostController;
-extern const pectin::OSMetaClass kpi_gMetaClass_IOUSBHostDevice;
 extern const pectin::OSMetaClass kpi_gMetaClass_AppleSDXC;
 extern const pectin::OSMetaClass kpi_gMetaClass_AppleSDXCSlot;
 extern const pectin::OSMetaClass kpi_gMetaClass_IOPCIDevice;
