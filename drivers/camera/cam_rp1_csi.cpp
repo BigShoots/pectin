@@ -514,12 +514,12 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
 bool advance_frame_isr(CamPortState &ps) noexcept {
     if (!ps.streaming) return false;
     const uint32_t st = ps.csi2_mmio.rd32(kCsi2Status);
-    const uint32_t fe_bits = csi2_status_irq_fe(0u) | csi2_status_irq_fe_ack(0u);
-    if ((st & fe_bits) == 0u) return false;
-
-    /* Clear latched channel 0 status bits and move on to a free buffer */
-    ps.csi2_mmio.wr32(kCsi2Status, st & csi2_status_irq_ch_mask(0u));
+    /* The line is level triggered: every bit left set, errors too, would raise it again. */
+    ps.csi2_mmio.wr32(kCsi2Status, st);
     platform::dsb_ld();
+    if ((st & csi2_status_irq_fe_ack(0u)) == 0u) return false;
+
+    /* The picture is in memory. Move on to a free buffer. */
 
     const uint32_t next = ps.order.complete();
     MmioBusAdapter csi2_bus{&ps.csi2_mmio};

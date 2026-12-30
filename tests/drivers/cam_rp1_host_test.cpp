@@ -471,9 +471,9 @@ void test_dphy_and_csi2() {
     assert(csi2.writes[2] == std::make_pair(csi2_ch_addr1(0u), 0x1u));
     assert(csi2.writes[3] == std::make_pair(csi2_ch_addr0(0u), 0x01234567u));
 
-    constexpr uint32_t ctrl = 0x2000f581u;
+    constexpr uint32_t ctrl = 0x20009581u;
     static_assert(csi2_capture_word(kMipiDtRaw10) == ctrl);
-    static_assert(csi2_capture_word(kMipiDtRaw12) == 0x2000f601u);
+    static_assert(csi2_capture_word(kMipiDtRaw12) == 0x20009601u);
 
     /* Verify csi2_start_channel_and_arm writes CH_CTRL BEFORE ADDR0 latch! */
     csi2.writes.clear();

@@ -557,10 +557,11 @@ inline constexpr uint8_t kMipiDtRaw10 = 0x2Bu;
 inline constexpr uint8_t kMipiDtRaw12 = 0x2Cu;
 
 /* Only VC0, packed lines and explicit re-arming are used by the capture ring.
- * The CSI-2 packet type occupies bits 12:7. Request the start, end and
- * end-acknowledge events for each DMA buffer. */
+ * The CSI-2 packet type occupies bits 12:7. Request only the end-acknowledge event,
+ * which comes once per picture when all of it is in memory. As in rp1-cfe/csi2.c, the
+ * plain end event doesn't count as a finished picture. */
 inline constexpr uint32_t csi2_capture_word(uint8_t packet_type) noexcept {
-    constexpr uint32_t frame_events = 7u << 13;
+    constexpr uint32_t frame_events = 4u << 13;
     constexpr uint32_t packed_dma = (1u << 29) | 1u;
     return packed_dma | frame_events | ((packet_type & 63u) << 7);
 }
