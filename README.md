@@ -37,7 +37,7 @@ The results on this page apply to the Pi 5 unless a row names another board.
 | USB-C | Works | [Network connection](docs/usb-c.md) to a Mac over the cable that powers the Pi. Tested on the Pi 500+. [USB devices](docs/usb-c.md#usb-devices) are in testing. |
 | GPIO | Works | Inputs, outputs, pull resistors, edge interrupts, PWM and clock outputs. |
 | UART, I²C and SPI | Ongoing | UART0, I²C1 and SPI0 are available in macOS, and more I²C and SPI buses on free pins. |
-| Camera | Works¹ | Camera Module 2 (IMX219) on CAM0, in QuickTime. |
+| Camera | Works¹ | Camera Module 1 (OV5647) on both ports at 720p and 30 fps, with natural colors from the Pi’s image processor. Camera Module 2 (IMX219) is in testing. |
 
 ## Displays
 

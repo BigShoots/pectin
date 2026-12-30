@@ -83,7 +83,7 @@ A superscript ¹ in the [README](../README.md) refers to the results below.
 | Pi 5, single monitor | 3840 × 2160 at 60 Hz with HiDPI and 2560 × 1080 at up to 120 Hz |
 | Pi 5, built-in wireless | Scanning and joining WPA2-Personal and WPA3-Personal networks through macOS, obtaining an IP address and exchanging data |
 | Pi 5, Bluetooth | Pairing and using a Bluetooth mouse |
-| Pi 5, CSI-2 camera | QuickTime captured color video from an IMX219 on CAM0. In testing: automatic white balance and brightness at 640 × 360, and no color bars during video. |
+| Pi 5, CSI-2 camera | Photo Booth showed an OV5647 (Camera Module 1.3) at 1280 × 720 and 30 fps on CAM/DISP 0 and 1, one at a time, with automatic exposure and white balance. In testing: the IMX219, which last worked in QuickTime before the image processor took over the colors, and a camera during hardware-decoded video. |
 | CM5, storage | USB startup and APFS TRIM on NVMe |
 
 [Build the runtime](runtime.md)
