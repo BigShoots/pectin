@@ -312,7 +312,8 @@ Ran run(Space &s,const hfe_write (&one)[HFE_PHASE1_WRITES],const hfe_write (&two
     MUST(mbox::hevc_clocks_owned() && sound());
     return Ran::done;
 }
-Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept {
+namespace {
+template<class AnyJob> Ran camera_processor(Space &s,const AnyJob &j,uint32_t &us) noexcept {
     us=0;
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return Ran::dead;
     {
@@ -326,6 +327,9 @@ Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept {
     MUST(sound());
     return Ran::done;
 }
+}
+Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept { return camera_processor(s,j,us); }
+Ran convert(Space &s,const isp::RawJob &j,uint32_t &us) noexcept { return camera_processor(s,j,us); }
 #undef MUST
 bool forget(Space &s) noexcept {
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return false;

@@ -446,7 +446,7 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
     ps.active_mode = mode;
 
     /* 2. Compute 64-byte cache-safe stride & allocate uncached DMA buffers */
-    const uint32_t stride = compute_csi_packed_stride(mode.width, mode.bpp);
+    const uint32_t stride = csi_stride(mode.width);
     uint64_t frame_bytes_u64 = 0ULL;
     if (!platform::checked_mul_u64(stride, mode.height, frame_bytes_u64) ||
         frame_bytes_u64 == 0ULL || frame_bytes_u64 > (16ULL * 1024ULL * 1024ULL)) {
@@ -685,59 +685,52 @@ bool stop_capture(uint32_t port) noexcept {
     return stop_capture_locked(*g_cam, port);
 }
 
-bool wait_completed_frame(uint32_t port, uint64_t prev_seq, uint64_t deadline_us,
-                          const uint8_t *&out_va, uint32_t &out_stride,
-                          uint32_t &out_w, uint32_t &out_h, uint64_t &out_seq) noexcept {
-    out_va = nullptr;
-    out_stride = 0u;
-    out_w = 0u;
-    out_h = 0u;
-    out_seq = 0ULL;
+bool capture_memory(uint32_t port, IOBufferMemoryDescriptor *(&out)[CamFrameRing::kBuffers]) noexcept {
+    if (!g_cam || port >= kNumCamPorts) return false;
+    platform::ScopedIoLock guard(g_cam->lock);
+    for (uint32_t i = 0; i < CamFrameRing::kBuffers; ++i)
+        if (!(out[i] = g_cam->ports[port].ring[i].desc)) return false;
+    return true;
+}
+
+/* False if there is nothing newer than what the reader has seen. */
+static bool take_newest(CamPortState &ps, uint64_t seen, RawPicture &out) noexcept {
+    if (ps.order.newest == CamFrameRing::kNone || ps.frames_captured == seen) return false;
+    platform::dsb_ld();
+    out.buffer = ps.order.read();
+    out.bytes = ps.ring[out.buffer].as<const uint8_t>();
+    out.stride = ps.stride_bytes;
+    out.width = ps.active_mode.width;
+    out.height = ps.active_mode.height;
+    out.number = ps.frames_captured;
+    return true;
+}
+
+bool wait_picture(uint32_t port, uint64_t seen, uint64_t deadline_us, RawPicture &out) noexcept {
     if (!g_cam || port >= kNumCamPorts) return false;
     CamPortState &ps = g_cam->ports[port];
     for (;;) {
         if (ps.irq_enabled && ps.irq_lock) {
             const bool irq = kpi_ml_set_interrupts_enabled(false);
             kpi_IOSimpleLockLock(ps.irq_lock);
-            const bool streaming = ps.streaming;
-            const bool ready = ps.order.newest != CamFrameRing::kNone && ps.frames_captured != prev_seq;
-            if (ready) {
-                platform::dsb_ld();
-                out_va = ps.ring[ps.order.read()].as<const uint8_t>();
-                out_stride = ps.stride_bytes;
-                out_w = ps.active_mode.width;
-                out_h = ps.active_mode.height;
-                out_seq = ps.frames_captured;
-                kpi_IOSimpleLockUnlock(ps.irq_lock);
-                kpi_ml_set_interrupts_enabled(irq);
-                return out_va != nullptr;
-            }
+            const bool taken = take_newest(ps, seen, out);
             const uint64_t now = now_usec();
-            if (!streaming || now >= deadline_us) {
-                kpi_IOSimpleLockUnlock(ps.irq_lock);
-                kpi_ml_set_interrupts_enabled(irq);
-                return false;
+            int waiting = kThreadAwakened;
+            if (!taken && ps.streaming && now < deadline_us) {
+                uint64_t delta = 0;
+                kpi_nanoseconds_to_absolutetime((deadline_us - now) * 1000ULL, &delta);
+                waiting = kpi_assert_wait_deadline(&ps.frames_captured, kThreadUnint, kpi_mach_absolute_time() + delta);
             }
-            uint64_t delta = 0;
-            kpi_nanoseconds_to_absolutetime((deadline_us - now) * 1000ULL, &delta);
-            const int ws = kpi_assert_wait_deadline(&ps.frames_captured, kThreadUnint,
-                                                    kpi_mach_absolute_time() + delta);
+            const bool done = taken || !ps.streaming || now >= deadline_us;
             kpi_IOSimpleLockUnlock(ps.irq_lock);
             kpi_ml_set_interrupts_enabled(irq);
-            if (ws == kThreadWaiting) (void)kpi_thread_block(nullptr);
+            if (done) return taken;
+            if (waiting == kThreadWaiting) (void)kpi_thread_block(nullptr);
         } else {
             {
                 platform::ScopedIoLock guard(g_cam->lock);
                 (void)poll_frame_locked(*g_cam, port);
-                if (ps.order.newest != CamFrameRing::kNone && ps.frames_captured != prev_seq) {
-                    platform::dsb_ld();
-                    out_va = ps.ring[ps.order.read()].as<const uint8_t>();
-                    out_stride = ps.stride_bytes;
-                    out_w = ps.active_mode.width;
-                    out_h = ps.active_mode.height;
-                    out_seq = ps.frames_captured;
-                    return out_va != nullptr;
-                }
+                if (take_newest(ps, seen, out)) return true;
             }
             if (now_usec() >= deadline_us) return false;
             kpi_IOSleep(2u);

@@ -28,8 +28,6 @@ enum Call : uint32_t {
     kOnBufferQueue = 2,     /* 2, 3, 4 and 26 leave an address for callbacks */
     kOnProperties = 3,
     kOnChangeRequest = 4,
-    kPerformChange = 5,
-    kAbortChange = 6,
     kInputQueue = 9,        /* returned buffers, host to driver */
     kOutputQueue = 10,      /* pictures, driver to host */
     kBufferCount = 11,
@@ -41,17 +39,14 @@ enum Call : uint32_t {
     kIsSettable = 17,
     kPropertySize = 18,
     kGetProperty = 19,
-    kSetProperty = 20,
     kBuffersReturned = 25,
     kOnPicture = 26,
 };
 
 /* A camera has a driver, one device and one stream. The driver is always object 1. */
 inline constexpr uint32_t kDriver = 1u, kDevice = 2u, kStream = 3u;
-inline constexpr uint32_t kStreamFormatChange = 3u; /* the action of a format change */
 
 inline constexpr uint32_t kPictures = 4u;           /* buffers in turn */
-inline constexpr uint32_t kMaxPictureBytes = 1280u * 720u * 2u;
 inline constexpr uint32_t kControlBytes = 256u;     /* the first 8 hold the time of the picture */
 
 /* Types for IOConnectMapMemory64. */
@@ -74,12 +69,8 @@ static_assert(sizeof(Format) == 48u && offsetof(Format, codec) == 0x14u && offse
 
 /* The host rounds the time of a picture to the time scale, so 1/30 would be too coarse. */
 inline constexpr uint64_t kThirtyPerSecond = 0x403e000000000000ull;
-inline constexpr uint32_t kFormats = 2u;
-inline constexpr Format kFormat[kFormats] = {
-    {kThirtyPerSecond, 1000u, 30000u, code("2vuy"), 0u, 1280u, 720u, {0u, 0u}, 0u},
-    {kThirtyPerSecond, 1000u, 30000u, code("2vuy"), 0u, 640u, 360u, {0u, 0u}, 0u},
-};
-static_assert(kFormat[0].bytes() == kMaxPictureBytes);
+/* The only format. macOS scales it for apps that want another size. */
+inline constexpr Format kFormat = {kThirtyPerSecond, 1000u, 30000u, code("2vuy"), 0u, 1280u, 720u, {0u, 0u}, 0u};
 
 inline void copy_bytes(void *to, const void *from, size_t bytes) noexcept {
     for (size_t i = 0; i < bytes; ++i) static_cast<uint8_t *>(to)[i] = static_cast<const uint8_t *>(from)[i];
@@ -92,7 +83,7 @@ struct Address { uint32_t object, selector, scope, element; };
 
 /* A property's value as the host expects it. */
 struct Value {
-    uint8_t bytes[2u * sizeof(Format)];
+    uint8_t bytes[sizeof(Format)];
     uint32_t count;
 
     void add(const void *data, uint32_t size) noexcept {
@@ -112,7 +103,7 @@ struct Value {
 };
 
 /* False for everything that a camera doesn't have. Lists can be empty. */
-inline bool read_property(const Identity &camera, uint32_t format, const Address &at, Value &value) noexcept {
+inline bool read_property(const Identity &camera, const Address &at, Value &value) noexcept {
     value.count = 0u;
     if (at.element != 0u) return false;
     const bool global = at.scope == code("glob");
@@ -136,35 +127,11 @@ inline bool read_property(const Identity &camera, uint32_t format, const Address
             if (!global) return false;
             if (at.selector == code("suid")) value.add(camera.stream);
             else if (at.selector == code("lnam")) value.add(camera.name);
-            else if (at.selector == code("pft ")) value.add(&kFormat[format], sizeof(Format));
-            else if (at.selector == code("pfta")) value.add(kFormat, sizeof kFormat);
+            else if (at.selector == code("pft ") || at.selector == code("pfta")) value.add(&kFormat, sizeof kFormat);
             else return false;
             return true;
         default: return false;
     }
-}
-
-inline bool settable(const Address &at) noexcept {
-    return at.object == kStream && at.selector == code("pft ") && at.scope == code("glob") && at.element == 0u;
-}
-
-/* Finds the format in the data of kSetProperty: the sizes of qualifier and value, then both. */
-inline bool parse_format(const void *data, uint32_t bytes, uint32_t &format) noexcept {
-    if (!data || bytes != 16u + sizeof(Format)) return false;
-    uint64_t size[2];
-    copy_bytes(size, data, sizeof size);
-    if (size[0] != 0u || size[1] != sizeof(Format)) return false;
-    const auto *wanted = static_cast<const uint8_t *>(data) + sizeof size;
-    for (uint32_t f = 0; f < kFormats; ++f) {
-        const auto *known = reinterpret_cast<const uint8_t *>(&kFormat[f]);
-        uint32_t i = 0;
-        while (i < sizeof(Format) && known[i] == wanted[i]) ++i;
-        if (i == sizeof(Format)) {
-            format = f;
-            return true;
-        }
-    }
-    return false;
 }
 
 struct QueueEntry { uint32_t buffer, data_offset, data_bytes, control_offset, control_bytes, reserved[3]; };

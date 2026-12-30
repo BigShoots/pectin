@@ -556,14 +556,15 @@ inline constexpr uint8_t kMipiDtRaw8  = 0x2Au;
 inline constexpr uint8_t kMipiDtRaw10 = 0x2Bu;
 inline constexpr uint8_t kMipiDtRaw12 = 0x2Cu;
 
-/* Only VC0, packed lines and explicit re-arming are used by the capture ring.
+/* Only VC0, packed lines and explicit re-arming are used by the capture ring. Each pixel is
+ * stored in the upper bits of 16, as the camera processor reads it (CSI2_MODE_REMAP in Linux).
  * The CSI-2 packet type occupies bits 12:7. Request only the end-acknowledge event,
  * which comes once per picture when all of it is in memory. As in rp1-cfe/csi2.c, the
  * plain end event doesn't count as a finished picture. */
 inline constexpr uint32_t csi2_capture_word(uint8_t packet_type) noexcept {
     constexpr uint32_t frame_events = 4u << 13;
-    constexpr uint32_t packed_dma = (1u << 29) | 1u;
-    return packed_dma | frame_events | ((packet_type & 63u) << 7);
+    constexpr uint32_t packed_dma = (1u << 29) | 1u, store_16_bits = 1u << 1;
+    return packed_dma | store_16_bits | frame_events | ((packet_type & 63u) << 7);
 }
 
 /* Program 16-byte aligned 64-bit RP1 DMA address (ADDR1 upper first, ADDR0 lower latches!). */
@@ -635,13 +636,8 @@ struct CamModeSpec {
     uint8_t bpp;             /* 10 or 12 */
 };
 
-/* Compute 64-byte cache-safe line stride for packed CSI-2 RAW10/RAW12. */
-inline constexpr uint32_t compute_csi_packed_stride(uint32_t width, uint8_t bpp) noexcept {
-    const uint32_t raw_bytes = (bpp == 10u) ? ((width * 5u + 3u) / 4u)
-                             : (bpp == 12u) ? ((width * 3u + 1u) / 2u)
-                                            : width;
-    return (raw_bytes + 63u) & ~63u;
-}
+/* Each pixel takes 16 bits, each line a multiple of 64 bytes. */
+inline constexpr uint32_t csi_stride(uint32_t width) noexcept { return (width * 2u + 63u) & ~63u; }
 
 struct SensorProbeEntry {
     SensorId id;
@@ -1018,8 +1014,9 @@ inline I2cStatus ov5647_tune(Sensor &sensor) noexcept {
         {0x370c, 0x03}, {0x3612, 0x59}, {0x3618, 0x00}, {0x3212, 0xa0},
         /* columns */
         {0x3800, 0x00}, {0x3801, 0x18}, {0x3804, 0x0a}, {0x3805, 0x27}, {0x3811, 0x04},
-        /* lens shading and black level */
-        {0x5000, 0xff}, {0x583e, 0xf0}, {0x583f, 0x40}, {0x5003, 0x08}, {0x5a00, 0x08},
+        /* no correction of the lens in the sensor, as in Linux, because the values in
+         * cam_tuning.hpp were measured without it. Then the black level. */
+        {0x5000, 0x06}, {0x5003, 0x08}, {0x5a00, 0x08},
         {0x4000, 0x09}, {0x4001, 0x02}, {0x4004, 0x04},
         /* analog tuning */
         {0x3630, 0x2e}, {0x3632, 0xe2}, {0x3633, 0x23}, {0x3634, 0x44}, {0x3636, 0x06},

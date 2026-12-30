@@ -6,8 +6,8 @@
  *       and IMX219 mode register sequences + exposure/gain math
  *   (c) RP1 Synopsys D-PHY hsfreqrange lookup across all 5 sensors, test-bus 0x44
  *       transaction, LP-11 sequencing, and CSI-2 64-bit RP1 DMA address latching
- *   (d) Conversion of packed RGGB10 to 2vuy video
- *   (e) Automatic exposure and white balance
+ *   (d) White balance and colors, with a model of the sensor and the camera processor
+ *   (e) Automatic exposure
  *   (f) Properties, formats and buffer queues for macOS's camera service
  */
 
@@ -19,7 +19,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <cstring>
+#include <algorithm>
 #include <map>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -463,8 +465,8 @@ void test_dphy_and_csi2() {
     /* Verify CSI-2 16-byte shifted 64-bit RP1 DMA programming & ADDR1-before-ADDR0 latch order */
     MockCsi2Bus csi2{};
     const uint64_t rp1_dma = 0x1012345670ULL; /* phys 0x12345670 | 0x10_0000_0000 */
-    const uint32_t stride = compute_csi_packed_stride(1640u, 10u);
-    assert(stride == 2048u + 64u); /* 1640*5/4 = 2050 -> aligned up to 64B = 2112 */
+    const uint32_t stride = csi_stride(1640u);
+    assert(stride == 3328u);
     const uint32_t frame_sz = stride * 1232u;
     csi2_program_dma_buffer(csi2, 0u, rp1_dma, stride, frame_sz);
     assert(csi2.writes.size() == 4u);
@@ -473,9 +475,9 @@ void test_dphy_and_csi2() {
     assert(csi2.writes[2] == std::make_pair(csi2_ch_addr1(0u), 0x1u));
     assert(csi2.writes[3] == std::make_pair(csi2_ch_addr0(0u), 0x01234567u));
 
-    constexpr uint32_t ctrl = 0x20009581u;
+    constexpr uint32_t ctrl = 0x20009583u;
     static_assert(csi2_capture_word(kMipiDtRaw10) == ctrl);
-    static_assert(csi2_capture_word(kMipiDtRaw12) == 0x20009601u);
+    static_assert(csi2_capture_word(kMipiDtRaw12) == 0x20009603u);
 
     /* Verify csi2_start_channel_and_arm writes CH_CTRL BEFORE ADDR0 latch! */
     csi2.writes.clear();
@@ -505,155 +507,139 @@ void test_dphy_and_csi2() {
 }
 
 /* =========================================================================
- * Test (d): Conversion of packed RGGB10 to 2vuy video at half size
+ * Test (d): Exposure and white balance, in a loop with a model of the sensor
+ * and of the camera processor
  * ========================================================================= */
-void fill_rggb10_packed_patch(std::vector<uint8_t> &raw, uint32_t stride,
-                              uint32_t w, uint32_t h,
-                              uint8_t r8, uint8_t g8, uint8_t b8) {
-    raw.assign(static_cast<size_t>(stride) * h, 0u);
-    for (uint32_t y = 0; y < h; ++y) {
-        uint8_t *row = raw.data() + y * stride;
-        const bool even_y = (y & 1u) == 0u;
-        for (uint32_t x = 0; x < w; x += 4u) {
-            const uint32_t grp = (x >> 2) * 5u;
-            if (even_y) {
-                /* R Gr R Gr */
-                row[grp + 0u] = r8;
-                row[grp + 1u] = g8;
-                row[grp + 2u] = r8;
-                row[grp + 3u] = g8;
-            } else {
-                /* Gb B Gb B */
-                row[grp + 0u] = g8;
-                row[grp + 1u] = b8;
-                row[grp + 2u] = g8;
-                row[grp + 3u] = b8;
+constexpr uint32_t kWidth = 1280u, kHeight = 720u;
+struct Rgb { double c[3]; };
+
+/* Colored fields in light of one color temperature, as the sensor sees them. The fields have
+ * linear sRGB values, so the inverse of the sensor's matrix gives what it measures. */
+struct Scene {
+    std::vector<uint16_t> raw = std::vector<uint16_t>(kWidth * kHeight);
+    Rgb field[9][16];
+
+    void light(const Tuning &tuning, uint32_t kelvin, double brightness) {
+        const White white = WhiteBalance::white_at(tuning, kelvin);
+        const Colors at = WhiteBalance{kelvin, 0u}.colors(tuning);
+        double m[3][3], inverse[3][3];
+        for (int i = 0; i < 9; ++i) m[i / 3][i % 3] = at.matrix[i] / 1024.0;
+        const auto minor = [&](int r, int c) {
+            return m[(r + 1) % 3][(c + 1) % 3] * m[(r + 2) % 3][(c + 2) % 3] - m[(r + 1) % 3][(c + 2) % 3] * m[(r + 2) % 3][(c + 1) % 3];
+        };
+        const double determinant = m[0][0] * minor(0, 0) + m[0][1] * minor(0, 1) + m[0][2] * minor(0, 2);
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) inverse[r][c] = minor(c, r) / determinant;
+        const double tint[3] = {white.red / 4096.0, 1.0, white.blue / 4096.0};
+        for (uint32_t y = 0; y < kHeight; ++y) for (uint32_t x = 0; x < kWidth; ++x) {
+            const Rgb &color = field[y / 80u][x / 80u];
+            const int c = (y & 1u) + (x & 1u);
+            double value = 0.0;
+            for (int k = 0; k < 3; ++k) value += inverse[c][k] * color.c[k];
+            value = tuning.black + value * tint[c] * brightness * (65536.0 - tuning.black);
+            raw[y * kWidth + x] = static_cast<uint16_t>(value < 0.0 ? 0u : value > 65535.0 ? 65535u : static_cast<uint32_t>(value) & ~63u);
+        }
+    }
+    const uint8_t *bytes() const { return reinterpret_cast<const uint8_t *>(raw.data()); }
+    /* What the camera processor makes of the middle of a field: linear sRGB. */
+    Rgb shown(const Tuning &tuning, const Colors &colors, uint32_t row, uint32_t column) const {
+        const uint16_t *at = &raw[(row * 80u + 40u) * kWidth + column * 80u + 40u];
+        const double gain[3] = {colors.red / 1024.0, colors.green / 1024.0, colors.blue / 1024.0};
+        const double sensor[3] = {static_cast<double>(at[0]), static_cast<double>(at[1]), static_cast<double>(at[kWidth + 1u])};
+        Rgb out{};
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
+            const double value = std::min(65535.0, std::max(0.0, sensor[c] - tuning.black) * gain[c]) / 65535.0;
+            out.c[r] += colors.matrix[r * 3 + c] / 1024.0 * value;
+        }
+        return out;
+    }
+};
+
+void test_colors() {
+    static_assert(csi_stride(1280u) == 2560u && csi_stride(1290u) % 64u == 0u);
+    assert(tuning_of(SensorId::Ov5647) == &kOv5647Tuning && tuning_of(SensorId::Imx219) == &kImx219Tuning && !tuning_of(SensorId::Imx708));
+    /* The table is the curve: it rises everywhere, and each step ends where the next point begins. */
+    assert((kGamma.point[0] & 0xffffu) == 0u && (kGamma.point[32] & 0xffffu) == 40642u && (kGamma.point[48] & 0xffffu) == 54876u);
+    for (uint32_t n = 0; n < 64u; ++n) {
+        const uint32_t end = (kGamma.point[n] & 0xffffu) + (kGamma.point[n] >> 16);
+        assert(kGamma.point[n] >> 16 > 0u && kGamma.point[n] >> 30 == 0u);
+        assert(end == (n < 63u ? kGamma.point[n + 1u] & 0xffffu : 65535u));
+    }
+
+    Scene scene;
+    std::minstd_rand dice(5u);
+    std::uniform_real_distribution<double> any(0.02, 0.6);
+    for (const Tuning *tuning : {&kOv5647Tuning, &kImx219Tuning}) {
+        for (const uint32_t kelvin : {2700u, 3600u, 4500u, 5600u, 7500u}) {
+            /* A third is gray, a quarter one large green area, and the rest is anything. */
+            for (uint32_t row = 0; row < 9u; ++row) for (uint32_t column = 0; column < 16u; ++column) {
+                const double gray = any(dice);
+                Rgb &field = scene.field[row][column];
+                if (column < 4u) field = {{0.05, 0.30, 0.08}};
+                else if (dice() % 2u) field = {{gray, gray, gray}};
+                else field = {{any(dice), any(dice), any(dice)}};
             }
-            row[grp + 4u] = 0u; /* LSBs */
-        }
-    }
-}
-
-void test_bayer_debayer() {
-    struct ColorCase {
-        const char *name;
-        uint8_t r, g, b;
-    };
-    const ColorCase cases[] = {
-        { "black", 0u,   0u,   0u   },
-        { "white", 255u, 255u, 255u },
-        { "red",   255u, 0u,   0u   },
-        { "green", 0u,   255u, 0u   },
-        { "blue",  0u,   0u,   255u },
-        { "gray",  128u, 128u, 128u },
-    };
-
-    const uint32_t src_w = 16u, src_h = 8u;
-    const uint32_t src_stride = compute_csi_packed_stride(src_w, 10u);
-    std::vector<uint8_t> raw;
-    std::vector<uint8_t> video((src_w / 2u) * 2u * (src_h / 2u), 0u);
-    const Balance unity{256u, 256u};
-
-    for (const auto &c : cases) {
-        fill_rggb10_packed_patch(raw, src_stride, src_w, src_h, c.r, c.g, c.b);
-        uint8_t exp_y, exp_u, exp_v;
-        rgb8_to_bt601(c.r, c.g, c.b, exp_y, exp_u, exp_v);
-
-        IspStats stats{};
-        assert(convert_half({raw.data(), src_stride, src_w, src_h}, unity, video.data(), src_w, stats));
-        for (size_t i = 0; i < video.size(); i += 4u) {
-            assert(video[i + 0u] == exp_u);
-            assert(video[i + 1u] == exp_y);
-            assert(video[i + 2u] == exp_v);
-            assert(video[i + 3u] == exp_y);
+            scene.field[0][8] = {{0.25, 0.25, 0.25}};
+            scene.field[0][9] = {{0.40, 0.10, 0.08}};
+            WhiteBalance white{};
+            Measurement measured;
+            scene.light(*tuning, kelvin, 0.6);
+            assert(measure(scene.bytes(), 2560u, kWidth, kHeight, tuning->black, measured));
+            for (uint32_t i = 0; i < 20u; ++i) white.update(*tuning, measured);
+            assert(white.kelvin > kelvin * 9u / 10u && white.kelvin < kelvin * 11u / 10u);
+            const Colors colors = white.colors(*tuning);
+            assert(colors.red >= 1024u && colors.green >= 1024u && colors.blue >= 1024u);
+            const Rgb gray = scene.shown(*tuning, colors, 0u, 8u), red = scene.shown(*tuning, colors, 0u, 9u);
+            for (const double c : gray.c) assert(c / gray.c[1] > 0.92 && c / gray.c[1] < 1.08);
+            assert(red.c[0] > red.c[1] * 3.0 && red.c[0] > red.c[2] * 3.0);
         }
     }
 
-    /* Invalid geometry / null pointer guards */
-    IspStats none{};
-    assert(!convert_half({nullptr, src_stride, src_w, src_h}, unity, video.data(), src_w, none));
-    assert(!convert_half({raw.data(), src_stride, 6u, src_h}, unity, video.data(), src_w, none));
-    assert(!convert_full({raw.data(), src_stride, src_w, 3u}, unity, video.data(), src_w * 2u, none));
-    assert(!convert_full({raw.data(), src_stride, src_w, src_h}, unity, video.data(), src_w, none));
-    printf("[PASS] test_bayer_debayer\n");
+    /* A slow change of the light, and darkness, which says nothing about the color */
+    WhiteBalance white{5000u, 0u};
+    Measurement measured;
+    scene.light(kOv5647Tuning, 3000u, 0.6);
+    assert(measure(scene.bytes(), 2560u, kWidth, kHeight, 1024u, measured));
+    white.update(kOv5647Tuning, measured);
+    assert(white.kelvin > 4600u && white.kelvin < 5000u);
+    scene.light(kOv5647Tuning, 3000u, 0.0);
+    assert(measure(scene.bytes(), 2560u, kWidth, kHeight, 1024u, measured) && measured.all.green == 0u);
+    const uint32_t before = white.kelvin;
+    white.update(kOv5647Tuning, measured);
+    assert(white.kelvin == before);
+    /* Overexposed: no zone counts, the brightness does. */
+    scene.light(kOv5647Tuning, 3000u, 100.0);
+    assert(measure(scene.bytes(), 2560u, kWidth, kHeight, 1024u, measured));
+    assert(measured.zone[4][8].green == 0u && measured.all.green > 60000u);
+    assert(!measure(nullptr, 2560u, kWidth, kHeight, 1024u, measured) && !measure(scene.bytes(), 2552u, kWidth, kHeight, 1024u, measured));
+    printf("[PASS] test_colors\n");
 }
 
 /* =========================================================================
- * Test (e): Conversion at full size, automatic exposure and white balance
+ * Test (e): Automatic exposure
  * ========================================================================= */
-void test_full_size_and_exposure() {
-    const uint32_t w = 64u, h = 32u;
-    const uint32_t stride = compute_csi_packed_stride(w, 10u);
-    std::vector<uint8_t> raw;
-    std::vector<uint8_t> video(w * h * 2u, 0u);
-    IspStats stats{};
-
-    /* 1. A neutral gray stays neutral */
-    fill_rggb10_packed_patch(raw, stride, w, h, 100u, 100u, 100u);
-    const RawFrame frame{raw.data(), stride, w, h};
-    assert(convert_full(frame, {256u, 256u}, video.data(), w * 2u, stats));
-    assert(stats.samples > 0u);
-    assert(stats.mean_r == 100u && stats.mean_g == 100u && stats.mean_b == 100u);
-    uint8_t exp_y, exp_u, exp_v;
-    rgb8_to_bt601(100u, 100u, 100u, exp_y, exp_u, exp_v);
-    assert(stats.mean_y == exp_y);
-    for (size_t i = 0; i < video.size(); i += 4u)
-        assert(video[i] == exp_u && video[i + 1u] == exp_y && video[i + 2u] == exp_v && video[i + 3u] == exp_y);
-
-    /* The white balance turns a tinted gray into the same one. The half-size picture gets
-     * the same colors and measures the same scene. */
-    fill_rggb10_packed_patch(raw, stride, w, h, 60u, 100u, 80u);
-    const RawFrame tinted{raw.data(), stride, w, h};
-    IspStats half{};
-    std::vector<uint8_t> small(w * h / 2u, 0u);
-    assert(convert_full(tinted, {427u, 320u}, video.data(), w * 2u, stats));
-    assert(convert_half(tinted, {427u, 320u}, small.data(), w, half));
-    assert(half.samples == stats.samples && half.mean_y == stats.mean_y);
-    assert(half.mean_r == 60u && half.mean_g == 100u && half.mean_b == 80u);
-    for (size_t i = 0; i < small.size(); ++i) assert(small[i] == video[i % 4u]);
-    assert(small[0] == exp_u && small[1] == exp_y && small[2] == exp_v);
-
-    /* 2. AE dark scene -> ramps exposure up, then ramps gain up */
-    AeAwbController ctrl{};
-    ctrl.reset(1763u);
-    const uint32_t exp0 = ctrl.exposure_lines;
-    IspStats dark{20u, 20u, 20u, 20u, 100u};
-    bool exp_ch = false, gain_ch = false;
-    for (uint32_t f = 0; f < 40u; ++f) {
-        (void)ctrl.update(dark, 1763u, exp_ch, gain_ch);
+void test_exposure() {
+    const Tuning &tuning = kOv5647Tuning;
+    const uint16_t frame_lines = kOv5647Mode.vts_default;
+    const Colors plain{1024u, 1024u, 1024u, {}};
+    assert(Exposure::brightness({1000u, 1000u, 1000u}, plain) == 1000u);
+    assert(Exposure::brightness({500u, 1000u, 250u}, {2048u, 1024u, 4096u, {}}) == 1000u);
+    /* The sensor answers with a delay of two pictures, and clips. One is a candle, the last the sun. */
+    for (const double light : {0.001, 0.05, 0.4, 3.0, 30.0}) {
+        Exposure exposure;
+        exposure.reset(frame_lines);
+        const auto seen = [&] {
+            const double value = light * 13107.0 * exposure.lines * exposure.gain_x256 / (400.0 * 256.0);
+            return static_cast<uint32_t>(value < 64511.0 ? value : 64511.0);
+        };
+        uint32_t changes = 0u;
+        for (uint32_t i = 0; i < 60u; ++i) changes = exposure.update(seen(), tuning.brightness, frame_lines) ? i : changes;
+        assert(changes < 45u);      /* six seconds at most */
+        assert(exposure.lines >= Exposure::kShortest && exposure.lines <= frame_lines && exposure.gain_x256 <= Exposure::kMostGain);
+        if (light > 0.01) assert(seen() > 11500u && seen() < 14700u);
+        else assert(exposure.gain_x256 == Exposure::kMostGain);
+        if (light > 0.3) assert(exposure.gain_x256 == 256u);       /* time before gain */
     }
-    assert(ctrl.exposure_lines > exp0);
-    assert(ctrl.exposure_lines == 1759u);
-    assert(ctrl.gain_x256 > 256u);
-
-    /* 3. AE bright scene -> lowers gain first, then lowers exposure */
-    IspStats bright{230u, 230u, 230u, 230u, 100u};
-    for (uint32_t f = 0; f < 80u; ++f) {
-        (void)ctrl.update(bright, 1763u, exp_ch, gain_ch);
-    }
-    assert(ctrl.gain_x256 == 256u);
-    assert(ctrl.exposure_lines < exp0);
-
-    /* 4. AE deadband stability: scene at target luma causes ZERO changes */
-    const uint32_t stable_exp = ctrl.exposure_lines;
-    const uint32_t stable_gain = ctrl.gain_x256;
-    IspStats neutral{118u, 118u, 118u, 118u, 100u};
-    for (uint32_t f = 0; f < 20u; ++f) {
-        assert(!ctrl.update(neutral, 1763u, exp_ch, gain_ch));
-        assert(!exp_ch && !gain_ch);
-    }
-    assert(ctrl.exposure_lines == stable_exp && ctrl.gain_x256 == stable_gain);
-
-    /* 5. Gray-World AWB: reddish scene lowers r_gain_x256 and raises b_gain_x256 smoothly */
-    ctrl.reset(1763u);
-    IspStats warm{160u, 110u, 70u, 118u, 100u};
-    for (uint32_t f = 0; f < 30u; ++f) {
-        (void)ctrl.update(warm, 1763u, exp_ch, gain_ch);
-    }
-    assert(ctrl.r_gain_x256 < 256u && ctrl.r_gain_x256 >= 128u);
-    assert(ctrl.b_gain_x256 > 256u && ctrl.b_gain_x256 <= 640u);
-    printf("[PASS] test_full_size_and_exposure (r_gain=%u b_gain=%u)\n",
-           ctrl.r_gain_x256, ctrl.b_gain_x256);
+    printf("[PASS] test_exposure\n");
 }
 
 /* The picture in the reader's hands must never be the next one to fill. */
@@ -687,7 +673,7 @@ void test_video_properties() {
     const Identity camera{"CAM0", "562E3416-A2C1-40BB-945E-EE025C376693", "A386C565-9AA0-47BB-8E99-56EF96016C3D"};
     Value value;
     const auto read = [&](uint32_t object, const char (&selector)[5], const char (&scope)[5] = "glob", uint32_t element = 0u) {
-        return read_property(camera, 1u, {object, code(selector), code(scope), element}, value);
+        return read_property(camera, {object, code(selector), code(scope), element}, value);
     };
     const auto is_object = [&](uint32_t id) { return value.count == 4u && !memcmp(value.bytes, &id, 4u); };
 
@@ -708,22 +694,10 @@ void test_video_properties() {
     assert(padded.count == 12u && padded.bytes[4] == 3u && padded.bytes[10] == 'c' && padded.bytes[11] == 0u);
     assert(read(kDevice, "uid ") && value.count == 44u && read(kStream, "suid") && value.count == 44u);
 
-    assert(read(kStream, "pfta") && value.count == 96u && !memcmp(value.bytes, kFormat, 96u));
-    assert(read(kStream, "pft ") && value.count == 48u && !memcmp(value.bytes, &kFormat[1], 48u));
+    assert(read(kStream, "pfta") && value.count == 48u && !memcmp(value.bytes, &kFormat, 48u));
+    assert(read(kStream, "pft ") && value.count == 48u && !memcmp(value.bytes, &kFormat, 48u));
     const double rate = 30.0;
-    assert(!memcmp(&kFormat[0].frame_rate, &rate, 8u));
-
-    /* A change names one of the formats exactly. */
-    struct { uint64_t qualifier, size; Format format; } change{0u, sizeof(Format), kFormat[1]};
-    static_assert(sizeof change == 64u);
-    uint32_t format = 7u;
-    assert(parse_format(&change, sizeof change, format) && format == 1u);
-    change.format.width = 800u;
-    assert(!parse_format(&change, sizeof change, format) && !parse_format(&change, 63u, format));
-    assert(!parse_format(nullptr, sizeof change, format));
-    change = {8u, sizeof(Format), kFormat[0]};
-    assert(!parse_format(&change, sizeof change, format));
-    assert(settable({kStream, code("pft "), code("glob"), 0u}) && !settable({kStream, code("pfta"), code("glob"), 0u}));
+    assert(!memcmp(&kFormat.frame_rate, &rate, 8u));
     printf("[PASS] test_video_properties\n");
 }
 
@@ -773,8 +747,8 @@ int main() {
     test_dw_i2c_framing();
     test_sensor_probe_and_imx219();
     test_dphy_and_csi2();
-    test_bayer_debayer();
-    test_full_size_and_exposure();
+    test_colors();
+    test_exposure();
     test_frame_ring();
     test_video_properties();
     test_video_buffers();

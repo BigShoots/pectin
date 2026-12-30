@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "cam_rp1_regs.hpp"
+#include "vma2_kpi.hpp"
 
 namespace pectin::cam {
 
@@ -45,12 +46,20 @@ bool get_port_info(uint32_t port, CamPortStatus &out) noexcept;
 bool start_capture(uint32_t port, uint32_t mode_idx = 0u, bool test_pattern = false) noexcept;
 bool stop_capture(uint32_t port) noexcept;
 
-/* Wait until a new raw CSI-2 frame completes (seq != prev_seq) or deadline_us expires.
- * Driven by the RP1 CSI-2 MSI-X frame-end interrupt when available.
- * The frame stays untouched until the next call for the same port. */
-bool wait_completed_frame(uint32_t port, uint64_t prev_seq, uint64_t deadline_us,
-                          const uint8_t *&out_va, uint32_t &out_stride,
-                          uint32_t &out_w, uint32_t &out_h, uint64_t &out_seq) noexcept;
+/* A picture as the sensor sent it, 16 bits for each pixel, in one of the buffers of the port. */
+struct RawPicture {
+    uint32_t buffer;
+    const uint8_t *bytes;
+    uint32_t stride, width, height;
+    uint64_t number;
+};
+
+/* Waits for a picture other than the one with the number `seen`. It stays untouched until the
+ * next call for the same port. */
+bool wait_picture(uint32_t port, uint64_t seen, uint64_t deadline_us, RawPicture &out) noexcept;
+
+/* The buffers of a port. They exist from the first start_capture on and are never released. */
+bool capture_memory(uint32_t port, IOBufferMemoryDescriptor *(&out)[CamFrameRing::kBuffers]) noexcept;
 
 /* Sensor exposure (coarse lines) and analog gain (8.8 fixed point, 256 = 1.0x). */
 bool set_exposure_lines(uint32_t port, uint32_t lines) noexcept;

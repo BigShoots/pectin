@@ -23,6 +23,7 @@ def runtime_notices(project=PROJECT):
          "Copyright (c) 2024-2025 tinyVision.ai Inc.", licenses / "zephyr.txt"),
         ("OV5647 settings adapted from Espressif\n"
          "Copyright (c) 2025 Espressif Systems (Shanghai) CO LTD", licenses / "espressif.txt"),
+        ("Camera colors from libcamera", licenses / "libcamera.txt"),
         ("Raspberry Pi 5 model in the picture for About This Mac", licenses / "raspberry-pi.txt"),
     ]
     blocks = []

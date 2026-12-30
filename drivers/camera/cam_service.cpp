@@ -1,6 +1,6 @@
 /* The Raspberry Pi's cameras as macOS cameras.
  *
- * sensor -> CSI-2 receiver (cam_rp1_csi.cpp) -> 4:2:2 video (cam_picture.hpp)
+ * sensor -> CSI-2 receiver (cam_rp1_csi.cpp) -> camera processor (drivers/video/isp.cpp)
  *        -> shared buffers -> com.apple.cmio.videodriverkithostextension -> apps
  *
  * See cam_video_protocol.hpp for what the host expects. Tradeoffs of this way: macOS lists each
@@ -13,6 +13,8 @@
 #include "cam_picture.hpp"
 #include "cam_rp1_csi.hpp"
 #include "cam_video_protocol.hpp"
+#include "hevc_service.hpp"
+#include "isp.hpp"
 #include "platform.hpp"
 #include "rp1.hpp"
 #include "service_class.hpp"
@@ -26,7 +28,7 @@ namespace {
 
 constexpr uint32_t kServiceBytes = 0x88u;   /* sizeof(IOService), checked at startup */
 constexpr uint32_t kClientBytes = 0x200u;
-constexpr uint32_t kRawBytes = compute_csi_packed_stride(1280u, 10u) * 720u;
+constexpr uint32_t kMeasureEvery = 4u;      /* pictures, so that the sensor has followed the last change */
 constexpr uint64_t kPatienceUs = 100000u;   /* three pictures */
 constexpr uint32_t kReferenceWords = 8u;    /* OSAsyncReference64 */
 constexpr const char *kHostEntitlement = "com.apple.private.cmio.extension.configuration";
@@ -47,7 +49,9 @@ struct Memory {
         if (!descriptor) return false;
         cpu = static_cast<uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(descriptor));
         if (cpu) mem_zero(cpu, bytes);
-        return cpu != nullptr;
+        /* Never completed, because the camera processor keeps its access to the pictures. */
+        return cpu && kpi_IOGeneralMemoryDescriptor_prepare(reinterpret_cast<IOMemoryDescriptor *>(descriptor),
+                                                            kIODirectionInOut) == kIOReturnSuccess;
     }
 };
 
@@ -75,14 +79,17 @@ struct Camera {
     uint16_t lines;
     bool running;
     uint32_t run;               /* counts the starts */
-    uint32_t format, wanted;
     Callback on_queue, on_properties, on_change, on_picture;
     Memory to_host, from_host, picture[kPictures], control[kPictures];
     Buffers buffers;
     uint32_t sent, dropped, returned;
 
-    uint8_t *raw;               /* picture thread: cached copy of the sensor's picture */
-    AeAwbController balance;
+    const Tuning *tuning;
+    hevc::service::Camera *processor;
+    uint32_t pictures;          /* from here on only for the picture thread */
+    Measurement measured;
+    WhiteBalance white;
+    Exposure exposure;
 
     void stop() noexcept {
         if (!running) return;
@@ -119,79 +126,84 @@ Camera *lock_client(const void *client) noexcept {
     return nullptr;
 }
 
-/* The sensor's DMA memory is uncached, where 32 bytes at a time read many times faster than single
- * ones: 10 ms for a converted picture instead of 55. bytes is a multiple of 32, since the line
- * stride is one of 64. */
-void copy_from_dma(uint8_t *dst, const uint8_t *src, size_t bytes) noexcept {
-    for (size_t i = 0; i < bytes; i += 32u) {
-        uint64_t a, b, c, d;
-        __asm__ volatile("ldp %0, %1, [%4]\n\tldp %2, %3, [%4, #16]\n\t"
-                         "stp %0, %1, [%5]\n\tstp %2, %3, [%5, #16]"
-                         : "=&r"(a), "=&r"(b), "=&r"(c), "=&r"(d)
-                         : "r"(src + i), "r"(dst + i) : "memory");
-    }
-}
-
 /* Passes each picture of the sensor on, or drops it if the host still holds all buffers. */
 void picture_thread(void *argument) noexcept {
     auto &camera = *static_cast<Camera *>(argument);
+    const Tuning &tuning = *camera.tuning;
     uint32_t run = 0u;
-    uint64_t seen = 0u;
+    RawPicture raw{};
+    Colors colors{};
     for (;;) {
-        uint32_t format, buffer;
         {
             platform::ScopedIoLock guard(camera.lock);
             while (!camera.running) (void)kpi_IOLockSleep(camera.lock, &camera.running, kThreadUnint);
             if (run != camera.run) {
                 run = camera.run;
-                seen = 0u;
-                camera.balance.reset(camera.lines);
+                raw.number = 0u;
+                camera.pictures = 0u;
+                camera.exposure.reset(camera.lines);
+                colors = camera.white.colors(tuning);
             }
         }
-        const uint8_t *dma = nullptr;
-        RawFrame raw;
-        raw.bytes = camera.raw;
-        if (!wait_completed_frame(camera.port, seen, now_usec() + kPatienceUs, dma, raw.stride, raw.width, raw.height, seen))
-            continue;
+        if (!wait_picture(camera.port, raw.number, now_usec() + kPatienceUs, raw)) continue;
         const uint64_t time = kpi_mach_absolute_time();
-        if (raw.stride * raw.height > kRawBytes) continue;
+        uint32_t buffer;
         {
             platform::ScopedIoLock guard(camera.lock);
             if (!camera.running || run != camera.run) continue;
             camera.returned += camera.buffers.reclaim();
             buffer = camera.buffers.free();
-            format = camera.format;
             if (buffer == Buffers::kNone) {
                 ++camera.dropped;
                 continue;
             }
         }
-        copy_from_dma(camera.raw, dma, raw.stride * raw.height);
-        const Format &video = kFormat[format];
-        const Balance balance{camera.balance.r_gain_x256, camera.balance.b_gain_x256};
-        const auto convert = video.width == raw.width ? convert_full : convert_half;
-        IspStats stats;
-        if (!convert(raw, balance, camera.picture[buffer].cpu, video.width * 2u, stats)) continue;
-        *reinterpret_cast<uint64_t *>(camera.control[buffer].cpu) = time;
+        const bool look_closer = camera.pictures++ % kMeasureEvery == 0u &&
+            measure(raw.bytes, raw.stride, raw.width, raw.height, tuning.black, camera.measured);
+        if (look_closer) {
+            camera.white.update(tuning, camera.measured);
+            colors = camera.white.colors(tuning);
+        }
+        hevc::isp::Look look{0u /* RGGB */, tuning.black, colors.red, colors.green, colors.blue, {}, kGamma.point};
+        for (uint32_t i = 0; i < 9u; ++i) look.matrix[i] = colors.matrix[i];
+        uint32_t us;
+        const bool developed = hevc::service::develop(*camera.processor, raw.buffer, buffer, look, us);
+        if (developed) *reinterpret_cast<uint64_t *>(camera.control[buffer].cpu) = time;
         {
             platform::ScopedIoLock guard(camera.lock);
             if (!camera.running || run != camera.run) continue;
-            if (camera.buffers.send(buffer, video.bytes())) ++camera.sent;
+            if (developed && camera.buffers.send(buffer, kFormat.bytes())) ++camera.sent;
             else ++camera.dropped;
             /* The host empties its whole queue each time, so a lost call does no harm. */
-            (void)camera.on_picture.send(kDevice, 0u, kStream);
+            if (developed) (void)camera.on_picture.send(kDevice, 0u, kStream);
         }
-        bool exposure = false, gain = false;
-        if (camera.balance.update(stats, camera.lines, exposure, gain)) {
-            if (exposure) (void)set_exposure_lines(camera.port, camera.balance.exposure_lines);
-            if (gain) (void)set_analog_gain_x256(camera.port, camera.balance.gain_x256);
+        if (look_closer && camera.exposure.update(Exposure::brightness(camera.measured.all, colors), tuning.brightness, camera.lines)) {
+            (void)set_exposure_lines(camera.port, camera.exposure.lines);
+            (void)set_analog_gain_x256(camera.port, camera.exposure.gain_x256);
         }
     }
+}
+
+/* The camera processor gets the buffers of the sensor and of the video once, and keeps them. */
+bool connect_processor(Camera &camera) noexcept {
+    if (camera.processor) return true;
+    hevc::service::CameraBuffers buffers;
+    static_assert(hevc::service::camera_raws == CamFrameRing::kBuffers && hevc::service::camera_videos == kPictures);
+    if (!capture_memory(camera.port, buffers.raw)) return false;
+    for (uint32_t i = 0; i < kPictures; ++i) buffers.video[i] = camera.picture[i].descriptor;
+    camera.processor = hevc::service::open_camera({kFormat.width, kFormat.height, csi_stride(kFormat.width), kFormat.width * 2u},
+                                                  buffers);
+    return camera.processor != nullptr;
 }
 
 IOReturn start(Camera &camera) noexcept {
     if (camera.running) return kIOReturnSuccess;
     if (!start_capture(camera.port, 1u /* 1280x720 */, false)) return kIOReturnIOError;
+    if (!connect_processor(camera)) {
+        (void)stop_capture(camera.port);
+        klog("[pectin:camera] CAM%u: the camera processor is not available\n", camera.port);
+        return kIOReturnNotReady;
+    }
     camera.sent = camera.dropped = camera.returned = 0u;
     ++camera.run;
     camera.running = true;
@@ -207,24 +219,13 @@ IOReturn connect_callback(Callback &callback, const IOExternalMethodArguments &a
     return kIOReturnSuccess;
 }
 
-/* The host confirms a change with kPerformChange before it takes effect. */
-IOReturn request_format(Camera &camera, const void *data, uint32_t bytes) noexcept {
-    uint32_t format;
-    if (!parse_format(data, bytes, format)) return kIOReturnUnsupported;
-    if (format == camera.format) return kIOReturnSuccess;
-    camera.wanted = format;
-    return camera.on_change.send(kDevice, kStreamFormatChange, format) ? kIOReturnSuccess : kIOReturnNotReady;
-}
-
 IOReturn property(Camera &camera, uint32_t call, IOExternalMethodArguments &args) noexcept {
     const Address at{static_cast<uint32_t>(args.scalarInput[0]), static_cast<uint32_t>(args.scalarInput[1]),
                      static_cast<uint32_t>(args.scalarInput[2]), static_cast<uint32_t>(args.scalarInput[3])};
-    if (call == kSetProperty)
-        return settable(at) ? request_format(camera, args.structureInput, args.structureInputSize) : kIOReturnUnsupported;
     Value value;
-    const bool known = read_property(kIdentity[camera.port], camera.format, at, value);
+    const bool known = read_property(kIdentity[camera.port], at, value);
     if (call == kHasProperty) args.scalarOutput[0] = known;
-    else if (call == kIsSettable) args.scalarOutput[0] = settable(at);
+    else if (call == kIsSettable) args.scalarOutput[0] = 0u;
     else {
         if (!known) return kIOReturnUnsupported;
         args.scalarOutput[0] = value.count;
@@ -242,12 +243,10 @@ struct Shape { uint8_t inputs, outputs; };
 bool shape_of(uint32_t call, Shape &shape) noexcept {
     switch (call) {
         case kOpen: case kOnBufferQueue: case kOnProperties: case kOnChangeRequest: case kOnPicture: shape = {0, 0}; break;
-        case kPerformChange: case kAbortChange: shape = {3, 0}; break;
         case kInputQueue: case kOutputQueue: case kBufferCount: shape = {2, 1}; break;
         case kPictureMemory: case kControlMemory: shape = {3, 1}; break;
         case kStart: case kStop: case kBuffersReturned: shape = {2, 0}; break;
         case kHasProperty: case kIsSettable: case kPropertySize: case kGetProperty: shape = {4, 1}; break;
-        case kSetProperty: shape = {4, 0}; break;
         default: return false;
     }
     return true;
@@ -266,13 +265,6 @@ IOReturn dispatch(Camera &camera, uint32_t call, IOExternalMethodArguments &args
         case kOnProperties: return connect_callback(camera.on_properties, args);
         case kOnChangeRequest: return connect_callback(camera.on_change, args);
         case kOnPicture: return connect_callback(camera.on_picture, args);
-        case kPerformChange:
-            if (in[0] != kDevice || in[1] != kStreamFormatChange || in[2] != camera.wanted) return kIOReturnBadArgument;
-            camera.format = camera.wanted;
-            return kIOReturnSuccess;
-        case kAbortChange:
-            camera.wanted = camera.format;
-            return kIOReturnSuccess;
         case kInputQueue: args.scalarOutput[0] = kInputQueueMemory; return kIOReturnSuccess;
         case kOutputQueue: args.scalarOutput[0] = kOutputQueueMemory; return kIOReturnSuccess;
         case kBufferCount: args.scalarOutput[0] = kPictures; return kIOReturnSuccess;
@@ -353,7 +345,6 @@ IOReturn open(void *self, task_t task, void *security, uint32_t type, OSDictiona
         if (camera->client) return false;
         camera->client = client;
         camera->buffers.reset();
-        camera->wanted = camera->format;
         return true;
     });
 }
@@ -405,18 +396,19 @@ bool describe(IOService *node) noexcept {
 }
 
 /* What a failed start has allocated stays until the next restart. It happens only once. */
-bool publish_camera(uint32_t port, uint16_t lines) noexcept {
+bool publish_camera(uint32_t port, uint16_t lines, const Tuning *tuning) noexcept {
+    if (!tuning) return false;
     auto *camera = static_cast<Camera *>(kpi_IOMallocData(sizeof(Camera)));
     if (!camera) return false;
     mem_zero(camera, sizeof(Camera));
     camera->port = port;
     camera->lines = lines;
+    camera->tuning = tuning;
     camera->lock = kpi_IOLockAlloc();
-    camera->raw = static_cast<uint8_t *>(kpi_IOMallocData(kRawBytes));
-    if (!camera->lock || !camera->raw) return false;
+    if (!camera->lock) return false;
     if (!camera->to_host.allocate(sizeof(Queue)) || !camera->from_host.allocate(sizeof(Queue))) return false;
     for (uint32_t i = 0; i < kPictures; ++i)
-        if (!camera->picture[i].allocate(kMaxPictureBytes) || !camera->control[i].allocate(kControlBytes)) return false;
+        if (!camera->picture[i].allocate(kFormat.bytes()) || !camera->control[i].allocate(kControlBytes)) return false;
     camera->buffers.to_host = reinterpret_cast<Queue *>(camera->to_host.cpu);
     camera->buffers.from_host = reinterpret_cast<Queue *>(camera->from_host.cpu);
     camera->buffers.reset();
@@ -446,7 +438,7 @@ void publish() noexcept {
             klog("[pectin:camera] cannot register the camera classes\n");
             return;
         }
-        if (!publish_camera(port, status.video_lines)) klog("[pectin:camera] CAM%u: cannot publish the camera\n", port);
+        if (!publish_camera(port, status.video_lines, tuning_of(status.sensor_id))) klog("[pectin:camera] CAM%u: cannot publish the camera\n", port);
     }
 }
 
