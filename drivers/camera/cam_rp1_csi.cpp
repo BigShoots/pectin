@@ -1,7 +1,7 @@
 /* Raspberry Pi 5 RP1 MIPI CSI-2 camera driver
  * for macOS 27.2.1 (vma2).
  *
- * Hardware verified against official raspberrypi/linux sources:
+ * No code comes from Linux. The hardware map was compared with raspberrypi/linux:
  *   - rp1.dtsi / bcm2712-rpi-5-b.dts (dual-port CAM0 & CAM1 map)
  *   - drivers/pinctrl/pinctrl-rp1.c  (Bank 2 GPIO 34/46 power, 38/39 i2c6, 40/41 i2c4)
  *   - drivers/clk/clk-rp1.c          (CLK_MIPI0_CFG @ 0x0c4, CLK_MIPI1_CFG @ 0x0d4)
@@ -174,7 +174,6 @@ struct CamPortState {
     const CamSensorOps *ops;
     CamModeSpec active_mode;
     uint32_t dphy_version;
-    uint8_t dphy_hsfreq_code;
     uint32_t stride_bytes;
     uint32_t frame_bytes;
     platform::UncachedDmaRegion ring[CamFrameRing::kBuffers];
@@ -475,7 +474,7 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
 
     MmioBusAdapter dphy_bus{&ps.dphy_mmio};
     if (!dphy_start_rx(dphy_bus, kext_delay_us, ps.probe.entry->mipi_lanes,
-                       ps.probe.entry->link_freq_mhz, ps.dphy_hsfreq_code)) {
+                       ps.probe.entry->lane_speed)) {
         vlog("[pectin:camera] %s: D-PHY start failed (lanes=%u freq=%uMHz)\n",
              cfg.name, ps.probe.entry->mipi_lanes, ps.probe.entry->link_freq_mhz);
         return false;
@@ -505,9 +504,9 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
     }
 
     ps.streaming = true;
-    vlog("[pectin:camera] %s: STREAMING %s (%ux%u RAW%u DT=0x%02x stride=%uB hsfreq=0x%02x ch_ctrl=0x%08x dma0=0x%llx)\n",
+    vlog("[pectin:camera] %s: STREAMING %s (%ux%u RAW%u DT=0x%02x stride=%uB speed=0x%02x ch_ctrl=0x%08x dma0=0x%llx)\n",
          cfg.name, mode.name, mode.width, mode.height, mode.bpp, mode.mipi_dt,
-         stride, ps.dphy_hsfreq_code, ch_ctrl, static_cast<unsigned long long>(dma0));
+         stride, ps.probe.entry->lane_speed, ch_ctrl, static_cast<unsigned long long>(dma0));
     return true;
 }
 

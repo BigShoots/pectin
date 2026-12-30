@@ -4,7 +4,7 @@
  *   (a) Synopsys DesignWare I2C register framing, RESTART/STOP, NACK/TX_ABRT & recovery
  *   (b) Multi-sensor auto-probe dispatch (IMX219, OV5647, IMX708+DW9807, IMX477, IMX296)
  *       and IMX219 mode register sequences + exposure/gain math
- *   (c) RP1 Synopsys D-PHY hsfreqrange lookup across all 5 sensors, test-bus 0x44
+ *   (c) RP1 Synopsys D-PHY lane speeds, test-bus 0x44
  *       transaction, LP-11 sequencing, and CSI-2 64-bit RP1 DMA address latching
  *   (d) White balance and colors, with a model of the sensor and the camera processor
  *   (e) Automatic exposure
@@ -432,34 +432,22 @@ void test_sensor_probe_and_imx219() {
 }
 
 /* =========================================================================
- * Test (c): D-PHY hsfreqrange lookup, LP-11 sequencing, and CSI-2 DMA latch
+ * Test (c): D-PHY lane speed, LP-11 sequencing, and CSI-2 DMA latch
  * ========================================================================= */
 void test_dphy_and_csi2() {
-    uint8_t code = 0u;
-    /* Out-of-range checks */
-    assert(!dphy_lookup_hsfreqrange(79u, code));
-    assert(!dphy_lookup_hsfreqrange(1501u, code));
-
-    /* All 5 official Pi cameras' link frequencies (DDR = 2 * link_freq_mhz) */
-    assert(dphy_lookup_hsfreqrange(221u * 2u, code) && code == 0x05u); /* OV5647: 442 Mbps */
-    assert(dphy_lookup_hsfreqrange(450u * 2u, code) && code == 0x29u); /* IMX708/477: 900 Mbps */
-    assert(dphy_lookup_hsfreqrange(456u * 2u, code) && code == 0x29u); /* IMX219: 912 Mbps */
-    assert(dphy_lookup_hsfreqrange(594u * 2u, code) && code == 0x3bu); /* IMX296: 1188 Mbps */
-
-    /* Boundary checks across full 80..1500 Mbps range */
-    assert(dphy_lookup_hsfreqrange(80u, code) && code == 0x00u);
-    assert(dphy_lookup_hsfreqrange(1500u, code) && code == 0x2cu);
-    for (uint32_t mbps = 80u; mbps <= 1500u; ++mbps) {
-        assert(dphy_lookup_hsfreqrange(mbps, code));
+    /* A sensor with a mode has the code for its speed, as in the manual of the SAMA7D65. */
+    for (const auto &sensor : kSensorProbeTable) {
+        const uint32_t mbps = sensor.link_freq_mhz * 2u;
+        if (!sensor.full_mode_init_ready) assert(sensor.lane_speed == 0u);
+        else if (mbps >= 400u && mbps <= 449u) assert(sensor.lane_speed == 0b0001100u);
+        else assert(mbps >= 900u && mbps <= 949u && sensor.lane_speed == 0b0010100u);
     }
 
-    /* Verify D-PHY start sequence & test-bus write of (0x29 << 1) = 0x52 to reg 0x44 */
     MockDphyBus dphy{};
-    assert(!dphy_start_rx(dphy, noop_delay_us, 2u, 0x800001c8u, code));
+    assert(!dphy_start_rx(dphy, noop_delay_us, 0u, kDphy900To949Mbps));
     assert(dphy.log.empty());
-    assert(dphy_start_rx(dphy, noop_delay_us, 2u, 456u, code));
-    assert(code == 0x29u);
-    assert(dphy.test_regs[kDphyTestRegHsRxLane0] == static_cast<uint8_t>(0x29u << 1));
+    assert(dphy_start_rx(dphy, noop_delay_us, 2u, kDphy900To949Mbps));
+    assert(dphy.test_regs[0x44u] == 0x14u);
     /* Final writes must release PHY_SHUTDOWNZ=1, DPHY_RSTZ=1, RESETN=0xffffffff */
     assert(dphy.log.size() >= 10u);
     assert(dphy.log[dphy.log.size() - 3] == std::make_pair(kDphyPhyShutdownZ, 1u));

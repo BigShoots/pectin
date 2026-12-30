@@ -1,6 +1,6 @@
 #pragma once
 /* Raspberry Pi 5 (RP1) MIPI CSI-2 Camera register definitions,
- * Synopsys DesignWare I2C polling master, Synopsys D-PHY hsfreqrange & test-bus
+ * Synopsys DesignWare I2C polling master, Synopsys D-PHY
  * programming, and multi-sensor auto-probe dispatch (IMX219, OV5647, IMX708 + DW9807,
  * IMX477, IMX296).
  *
@@ -8,8 +8,8 @@
  * code compiles in both the ARM64 macOS 27.2.1 kext (-mgeneral-regs-only) and
  * the host ASan/UBSan verification test suite.
  *
- * All register offsets, pinmux funcsel indices, clock offsets, I2C addresses,
- * chip IDs, and D-PHY / CSI-2 bitfields verified against official raspberrypi/linux:
+ * No code comes from Linux. Register offsets, pin functions, clock offsets, I2C addresses,
+ * chip IDs, and D-PHY / CSI-2 bitfields were compared with raspberrypi/linux:
  *   - arch/arm64/boot/dts/broadcom/rp1.dtsi & bcm2712-rpi-5-b.dts
  *   - drivers/pinctrl/pinctrl-rp1.c
  *   - drivers/clk/clk-rp1.c
@@ -391,51 +391,14 @@ inline constexpr uint32_t kDphyTstCtrl0Clr      = 1u << 0;
 inline constexpr uint32_t kDphyTstCtrl0Clk      = 1u << 1;
 inline constexpr uint32_t kDphyTstCtrl1TestEn   = 1u << 16;
 
-/* D-PHY internal test-bus register addresses */
-inline constexpr uint8_t kDphyTestRegHsRxLane0  = 0x44u; /* hsfreqrange << 1 */
+/* The receiver has to know roughly how fast a lane is. The codes and the way to write them are in
+ * the manual of Microchip's SAMA7D65, which has the same Synopsys receiver ("High-Speed Frequency
+ * Range Control Operation"). */
+inline constexpr uint8_t kDphyLaneSpeed         = 0x44u;
+inline constexpr uint8_t kDphy400To449Mbps      = 0x0cu;
+inline constexpr uint8_t kDphy900To949Mbps      = 0x14u;
 
-struct DphyHsFreqEntry {
-    uint16_t max_mbps;
-    uint8_t code;
-};
-
-/* Synopsys DesignWare MIPI D-PHY 1.5 Gbps hsfreqrange lookup table (80..1500 Mbps).
- * Verified against Synopsys D-PHY Databook Table 5-7 & Linux Synopsys D-PHY / rp1-cfe drivers.
- * Covers all 5 official Pi camera sensors:
- *   OV5647  (221 MHz DDR =  442 Mbps -> 0x05)
- *   IMX708  (450 MHz DDR =  900 Mbps -> 0x29)
- *   IMX477  (450 MHz DDR =  900 Mbps -> 0x29)
- *   IMX219  (456 MHz DDR =  912 Mbps -> 0x29)
- *   IMX296  (594 MHz DDR = 1188 Mbps -> 0x3b)
- */
-inline constexpr DphyHsFreqEntry kDphyHsFreqTable[] = {
-    {  89u, 0x00u }, {  99u, 0x10u }, { 109u, 0x20u }, { 119u, 0x30u },
-    { 129u, 0x01u }, { 139u, 0x11u }, { 149u, 0x21u }, { 159u, 0x31u },
-    { 169u, 0x02u }, { 179u, 0x12u }, { 189u, 0x22u }, { 204u, 0x32u },
-    { 219u, 0x03u }, { 234u, 0x13u }, { 249u, 0x23u }, { 274u, 0x33u },
-    { 299u, 0x04u }, { 324u, 0x14u }, { 349u, 0x25u }, { 399u, 0x35u },
-    { 449u, 0x05u }, { 499u, 0x16u }, { 549u, 0x26u }, { 599u, 0x37u },
-    { 649u, 0x07u }, { 699u, 0x17u }, { 749u, 0x27u }, { 799u, 0x39u },
-    { 849u, 0x09u }, { 899u, 0x19u }, { 949u, 0x29u }, { 999u, 0x3au },
-    {1049u, 0x0au }, {1099u, 0x1au }, {1149u, 0x2au }, {1199u, 0x3bu },
-    {1249u, 0x0bu }, {1299u, 0x1bu }, {1349u, 0x2bu }, {1399u, 0x3cu },
-    {1449u, 0x0cu }, {1499u, 0x1cu }, {1500u, 0x2cu },
-};
-
-/* Look up Synopsys D-PHY hsfreqrange code from per-lane Mbps (2 * link_freq_mhz).
- * Returns false if lane_mbps is outside [80, 1500] Mbps. */
-inline constexpr bool dphy_lookup_hsfreqrange(uint32_t lane_mbps, uint8_t &out_code) noexcept {
-    if (lane_mbps < 80u || lane_mbps > 1500u) return false;
-    for (const auto &e : kDphyHsFreqTable) {
-        if (lane_mbps <= e.max_mbps) {
-            out_code = e.code;
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Indirect D-PHY test-bus write transaction (verified against rp1-cfe/dphy.c). */
+/* Write a register behind the test bus of the receiver. */
 template <typename Bus, typename DelayUs>
 inline uint8_t dphy_test_transaction(Bus &dphy, DelayUs delay_us, uint8_t reg, uint8_t data) noexcept {
     /* 1. Drive TESTCLK high, TESTEN low, present address byte */
@@ -459,10 +422,8 @@ inline uint8_t dphy_test_transaction(Bus &dphy, DelayUs delay_us, uint8_t reg, u
 /* Start the receiver from reset, with the sensor still in standby. */
 template <typename Bus, typename DelayUs>
 inline bool dphy_start_rx(Bus &dphy, DelayUs delay_us, uint32_t active_lanes,
-                          uint32_t link_freq_mhz, uint8_t &out_code) noexcept {
+                          uint8_t speed) noexcept {
     if (active_lanes == 0u || active_lanes > 4u) return false;
-    if (link_freq_mhz > 750u || !dphy_lookup_hsfreqrange(link_freq_mhz * 2u, out_code))
-        return false;
 
     /* Keep the receiver isolated while changing lane count and clock range.
      * Each control edge needs its own settling interval before the next edge. */
@@ -476,8 +437,7 @@ inline bool dphy_start_rx(Bus &dphy, DelayUs delay_us, uint32_t active_lanes,
     settle(kDphyPhyTstCtrl0, kDphyTstCtrl0Clr, 5);
     settle(kDphyPhyTstCtrl0, 0, 5);
     dphy.wr32(kDphyNLanes, active_lanes - 1);
-    dphy_test_transaction(dphy, delay_us, kDphyTestRegHsRxLane0,
-                          static_cast<uint8_t>(out_code << 1));
+    dphy_test_transaction(dphy, delay_us, kDphyLaneSpeed, speed);
 
     settle(kDphyPhyShutdownZ, 1, 15);
     settle(kDphyDphyRstZ, 1, 15);
@@ -652,7 +612,8 @@ struct SensorProbeEntry {
     uint16_t expected_id;
     uint8_t vcm_i2c_addr;    /* 0x0c for DW9807 on IMX708, 0 otherwise */
     uint8_t mipi_lanes;
-    uint32_t link_freq_mhz;
+    uint32_t link_freq_mhz;  /* each lane sends two bits per period */
+    uint8_t lane_speed;      /* kDphy..., 0 for sensors without a mode */
     uint8_t default_dt;
     bool full_mode_init_ready;
 };
@@ -661,27 +622,27 @@ inline constexpr SensorProbeEntry kSensorProbeTable[] = {
     {
         SensorId::Imx219, "imx219", "Raspberry Pi Camera Module v2 (IMX219)",
         0x10u, 0x0000u, SensorReadOrder::BigEndian16, 0xFFFFu, 0u, 0x0219u,
-        0x00u, 2u, 456u, kMipiDtRaw10, true,
+        0x00u, 2u, 456u, kDphy900To949Mbps, kMipiDtRaw10, true,
     },
     {
         SensorId::Ov5647, "ov5647", "Raspberry Pi Camera Module v1 (OV5647)",
         0x36u, 0x300Au, SensorReadOrder::BigEndian16, 0xFFFFu, 0u, 0x5647u,
-        0x00u, 2u, 221u, kMipiDtRaw10, true,
+        0x00u, 2u, 221u, kDphy400To449Mbps, kMipiDtRaw10, true,
     },
     {
         SensorId::Imx708, "imx708", "Raspberry Pi Camera Module 3 (IMX708)",
         0x1Au, 0x0016u, SensorReadOrder::BigEndian16, 0xFFFFu, 0u, 0x0708u,
-        0x0Cu /* DW9807 VCM */, 2u, 450u, kMipiDtRaw10, false, /* probe + VCM verified */
+        0x0Cu /* DW9807 VCM */, 2u, 450u, 0u, kMipiDtRaw10, false, /* probe + VCM verified */
     },
     {
         SensorId::Imx477, "imx477", "Raspberry Pi HQ Camera (IMX477)",
         0x1Au, 0x0016u, SensorReadOrder::BigEndian16, 0xFFFFu, 0u, 0x0477u,
-        0x00u, 2u, 450u, kMipiDtRaw12, false, /* probe verified */
+        0x00u, 2u, 450u, 0u, kMipiDtRaw12, false, /* probe verified */
     },
     {
         SensorId::Imx296, "imx296", "Raspberry Pi Global Shutter Camera (IMX296)",
         0x1Au, 0x3148u, SensorReadOrder::LittleEndian16, 0x01FFu, 6u, 296u,
-        0x00u, 1u, 594u, kMipiDtRaw10, false, /* probe verified (BIT(15) = mono flag) */
+        0x00u, 1u, 594u, 0u, kMipiDtRaw10, false, /* probe verified (BIT(15) = mono flag) */
     },
 };
 
