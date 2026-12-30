@@ -306,6 +306,9 @@ def main():
     dt.put("/device-tree/chosen", "dram-type", b"LPDDR4X\x00")
     dt.put("/device-tree/chosen", "random-seed", os.urandom(256))
     dt.put("/device-tree/chosen", "protected-data-access", bytes(4))
+    # Without this table of factory data, libMobileGestalt waits 5 s for a service of Apple hardware in every process
+    # that doesn't see a virtual machine. This one is valid and has no entries.
+    dt.put("/device-tree/chosen", "syscfg-v2-data", struct.pack("<4s5I", b"gfCS", 24, 24, 0x20002, 0, 0))
     dt.put("/device-tree/chosen", "sepfw-load-at-boot", bytes(4))
     # Machine timeouts: values are u64 picoseconds for MACHINE_TIMEOUT_UNIT_TIMEBASE timeouts like
     # debug-ack (converted with nanoseconds_to_absolutetime), -scale factors are u32. Apple's vma2
