@@ -268,6 +268,10 @@ void test_dw_i2c_framing() {
  * Test (b): Multi-sensor auto-probe dispatch & IMX219 exposure/gain/mode math
  * ========================================================================= */
 void test_sensor_probe_and_imx219() {
+    /* The two ports reach their bus through different pin functions (pinctrl-rp1.c in Linux) */
+    assert(kCamPorts[0].i2c_sda_gpio == 38u && kCamPorts[0].i2c_scl_gpio == 39u && kCamPorts[0].i2c_funcsel == 3u);
+    assert(kCamPorts[1].i2c_sda_gpio == 40u && kCamPorts[1].i2c_scl_gpio == 41u && kCamPorts[1].i2c_funcsel == 2u);
+
     /* An interrupted unlock or PLL change must never continue programming. */
     struct Sensor {
         unsigned writes = 0, fail = 0;

@@ -50,7 +50,8 @@ inline constexpr uint32_t kRp1Bank2FirstGpio    = 34u;
 inline constexpr uint32_t kRp1Bank2GpioCount    = 20u; /* GPIO 34..53 */
 
 inline constexpr uint32_t kGpioCtrlFuncselMask  = 0x1Fu;
-inline constexpr uint32_t kFuncselI2cBank2      = 3u; /* PIN(38..41): a3 = i2c6 / i2c4 */
+inline constexpr uint32_t kFuncselI2c6          = 3u; /* GPIO 38/39: a3 = i2c6 */
+inline constexpr uint32_t kFuncselI2c4          = 2u; /* GPIO 40/41: a2 = i2c4 (a3 = spi6) */
 inline constexpr uint32_t kFuncselSysRio        = 5u; /* a5 = SYS_RIO (GPIO) */
 
 inline constexpr uint32_t kRioOut               = 0x00u;
@@ -84,7 +85,7 @@ struct CamPortConfig {
     uint32_t power_gpio;       /* cam0_reg=GPIO34, cam1_reg=GPIO46 (enable-active-high) */
     uint32_t i2c_sda_gpio;     /* CAM0=GPIO38 (i2c6), CAM1=GPIO40 (i2c4) */
     uint32_t i2c_scl_gpio;     /* CAM0=GPIO39 (i2c6), CAM1=GPIO41 (i2c4) */
-    uint32_t i2c_funcsel;      /* 3 (a3) */
+    uint32_t i2c_funcsel;      /* i2c6 or i2c4 on these pins */
     uint64_t i2c_offset;       /* rp1_i2c6=0x088000, rp1_i2c4=0x080000 */
     uint64_t csi2_offset;      /* rp1_csi0=0x110000, rp1_csi1=0x128000 */
     uint64_t dphy_offset;      /* rp1_csi0=0x114000, rp1_csi1=0x12c000 */
@@ -99,7 +100,7 @@ struct CamPortConfig {
 inline constexpr CamPortConfig kCamPorts[kNumCamPorts] = {
     {
         0u, "CAM0",
-        34u, 38u, 39u, kFuncselI2cBank2,
+        34u, 38u, 39u, kFuncselI2c6,
         0x088000ULL, /* rp1_i2c6 (i2c_csi_dsi0) */
         0x110000ULL, /* rp1_csi0 CSI2 DMA */
         0x114000ULL, /* rp1_csi0 DW D-PHY / CSI Host */
@@ -110,7 +111,7 @@ inline constexpr CamPortConfig kCamPorts[kNumCamPorts] = {
     },
     {
         1u, "CAM1",
-        46u, 40u, 41u, kFuncselI2cBank2,
+        46u, 40u, 41u, kFuncselI2c4,
         0x080000ULL, /* rp1_i2c4 (i2c_csi_dsi1) */
         0x128000ULL, /* rp1_csi1 CSI2 DMA */
         0x12c000ULL, /* rp1_csi1 DW D-PHY / CSI Host */
