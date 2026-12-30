@@ -105,7 +105,7 @@ class Tests(unittest.TestCase):
     def test_app_cryptex_uses_manifest_digest(self):
         with tempfile.TemporaryDirectory() as d, zipfile.ZipFile(io.BytesIO(), "w") as archive:
             manifest = {}
-            for key in [*restore.CACHES, "KernelCache", "DeviceTree", "Cryptex1,AppOS"]:
+            for key in [*restore.CACHES, "KernelCache", "MacKernelCache", "DeviceTree", "Cryptex1,AppOS"]:
                 path = f"component-{len(manifest)}"
                 archive.writestr(path, key.encode())
                 manifest[key] = {"Info": {"Path": path}, "Digest": hashlib.sha384(key.encode()).digest()}

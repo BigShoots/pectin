@@ -16,7 +16,7 @@ Run commands from the repository root. Place the inputs under `inputs/` or set `
 
 | Input path | Required contents |
 | --- | --- |
-| `apple/` | Unpacked `vma2_raw.img`, `DeviceTree.vma2macosap.bin` and the four trust caches named by [the kernel builder](../kernel/build.py) in `CACHES`, each with the suffix `.trustcache` |
+| `apple/` | Unpacked `vma2_raw.img`, `mac_raw.img` (the kernelcache of a Mac17,7, for [USB serial ports](apple-usb.md#serial-ports)), `DeviceTree.vma2macosap.bin` and the four trust caches named by [the kernel builder](../kernel/build.py) in `CACHES`, each with the suffix `.trustcache` |
 | [`apple/RosettaUpdateAuto.pkg`](https://swcdn.apple.com/content/downloads/12/32/142-52991-A_BIRZ7O16Y9/8ytqjji028dhsw6906iryimzipi6kkvcam/RosettaUpdateAuto.pkg) | Rosetta 2. Only needed for [Intel apps](rosetta.md) |
 | `firmware/` | The [device trees](#device-trees), `bcm4345c0_fw.hpp` and the `brcmfmac43455-sdio` files ending in `.bin`, `.clm_blob` and `.txt` |
 | [`mesa-26.3.2.tar.xz`](https://archive.mesa3d.org/mesa-26.3.2.tar.xz) | Original Mesa archive, checked by [the Mesa build](../third_party/mesa/build.sh) |

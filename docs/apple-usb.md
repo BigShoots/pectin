@@ -16,6 +16,12 @@ USB stays on while the Pi sleeps, and every event of a USB controller ends the s
 - **Frame counter.** A running controller reports each wrap of its frame counter, about every two seconds. That report is off during sleep.
 - **Events while falling asleep.** macOS suspends its keyboard and mouse driver up to 0.06 seconds before the board sleeps, or about 1.5 seconds with a USB disk that it has to switch off. After a report in that time nobody asks the device for the next one, so it could not wake the Pi. Data from an interrupt endpoint in that time therefore ends the sleep at once. Keyboards and mice use such endpoints. Disks use bulk endpoints, so their last transfers don't count.
 
+## Serial ports
+
+Devices with a standard USB serial port (CDC ACM), such as a Flipper Zero or many microcontroller boards, show up as `/dev/cu.usbmodem*`, as on a Mac. Apple leaves the two drivers for that, `com.apple.driver.usb.cdc.acm` and `com.apple.driver.usb.serial`, out of the kernel for virtual Macs. The [kernel build](../kernel/usb_serial.py) takes them from the Mac kernelcache of the same macOS build. They take the place of two drivers for hardware that no Raspberry Pi has: Apple’s Bluetooth chips and the light sensor of its laptops.
+
+A driver of our own would work with any kernelcache, but it would have to copy the behavior of Apple’s. The price of Apple’s drivers is a second kernelcache as an input, which has to match for every macOS version.
+
 ## Source and credit
 
 pectin adapts [Cam396’s USB bridge for Project Malum](https://github.com/Cam396/ProjectMalum/blob/65bfb7f8b981480df144823606b36a1d17c553d5/docs/APPLE-USB-STACK.md). Copyright (c) 2026 cam396. See [Project Malum’s MIT license and scope note](../third_party/licenses/cam396.txt).
