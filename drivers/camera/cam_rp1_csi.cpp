@@ -23,7 +23,6 @@ namespace pectin::cam {
 
 namespace {
 
-inline constexpr uint32_t kRingBufCount = 2u; /* Ping-pong CSI-2 ch0 DMA buffers */
 inline constexpr uint32_t kDefaultBootMode = 1u;
 
 struct MmioBusAdapter {
@@ -178,10 +177,8 @@ struct CamPortState {
     uint8_t dphy_hsfreq_code;
     uint32_t stride_bytes;
     uint32_t frame_bytes;
-    platform::UncachedDmaRegion ring[kRingBufCount];
-    uint32_t active_buf_idx;
-    uint32_t ready_buf_idx;
-    bool have_completed_frame;
+    platform::UncachedDmaRegion ring[CamFrameRing::kBuffers];
+    CamFrameRing order;
     uint64_t frames_captured;
 };
 
@@ -448,7 +445,7 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
     }
     ps.active_mode = mode;
 
-    /* 2. Compute 64-byte cache-safe stride & allocate ping-pong uncached DMA buffers */
+    /* 2. Compute 64-byte cache-safe stride & allocate uncached DMA buffers */
     const uint32_t stride = compute_csi_packed_stride(mode.width, mode.bpp);
     uint64_t frame_bytes_u64 = 0ULL;
     if (!platform::checked_mul_u64(stride, mode.height, frame_bytes_u64) ||
@@ -458,7 +455,7 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
         return false;
     }
     const uint32_t frame_bytes = static_cast<uint32_t>(frame_bytes_u64);
-    for (uint32_t i = 0; i < kRingBufCount; ++i) {
+    for (uint32_t i = 0; i < CamFrameRing::kBuffers; ++i) {
         if (!ps.ring[i].valid() || ps.ring[i].size_bytes < frame_bytes) {
             if (!ps.ring[i].alloc(frame_bytes, 4096u)) {
                 vlog("[pectin:camera] %s: DMA ring[%u] alloc (%u B) failed\n", cfg.name, i, frame_bytes);
@@ -468,9 +465,7 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
     }
     ps.stride_bytes = stride;
     ps.frame_bytes = frame_bytes;
-    ps.active_buf_idx = 0u;
-    ps.ready_buf_idx = 0u;
-    ps.have_completed_frame = false;
+    ps.order.start();
     ps.frames_captured = 0ULL;
 
     /* 3. Start RP1 D-PHY into LP-11 BEFORE enabling sensor streaming */
@@ -494,7 +489,7 @@ bool start_capture_locked(CamDriverState &s, uint32_t port, uint32_t mode_idx,
     ps.csi2_mmio.wr32(kCsi2Qos, 0u);
     ps.csi2_mmio.wr32(kCsi2Status, 0xFFFFFFFFu);
 
-    const uint64_t dma0 = platform::phys_to_rp1_dma(ps.ring[0].phys);
+    const uint64_t dma0 = platform::phys_to_rp1_dma(ps.ring[ps.order.filling].phys);
     const uint32_t ch_ctrl = csi2_start_channel_and_arm(
         csi2_bus, 0u, mode.mipi_dt, mode.width, mode.height, dma0, stride, frame_bytes);
     platform::dsb_sy();
@@ -522,20 +517,16 @@ bool advance_frame_isr(CamPortState &ps) noexcept {
     const uint32_t fe_bits = csi2_status_irq_fe(0u) | csi2_status_irq_fe_ack(0u);
     if ((st & fe_bits) == 0u) return false;
 
-    /* Clear latched channel 0 status bits and flip ping-pong buffer */
+    /* Clear latched channel 0 status bits and move on to a free buffer */
     ps.csi2_mmio.wr32(kCsi2Status, st & csi2_status_irq_ch_mask(0u));
     platform::dsb_ld();
 
-    const uint32_t completed = ps.active_buf_idx;
-    const uint32_t next = (completed + 1u) % kRingBufCount;
+    const uint32_t next = ps.order.complete();
     MmioBusAdapter csi2_bus{&ps.csi2_mmio};
     csi2_program_dma_buffer(csi2_bus, 0u, platform::phys_to_rp1_dma(ps.ring[next].phys),
                             ps.stride_bytes, ps.frame_bytes);
     platform::dsb_sy();
 
-    ps.ready_buf_idx = completed;
-    ps.active_buf_idx = next;
-    ps.have_completed_frame = true;
     __atomic_store_n(&ps.frames_captured, ps.frames_captured + 1ULL, __ATOMIC_RELEASE);
     return true;
 }
@@ -634,6 +625,7 @@ bool init() noexcept {
         return false;
     }
     mem_zero(s, sizeof(CamDriverState));
+    for (auto &port : s->ports) port.order = {};
     s->lock = kpi_IOLockAlloc();
     if (!s->lock) {
         kpi_IOFreeData(s, sizeof(CamDriverState));
@@ -708,10 +700,10 @@ bool wait_completed_frame(uint32_t port, uint64_t prev_seq, uint64_t deadline_us
             const bool irq = kpi_ml_set_interrupts_enabled(false);
             kpi_IOSimpleLockLock(ps.irq_lock);
             const bool streaming = ps.streaming;
-            const bool ready = ps.have_completed_frame && ps.frames_captured != prev_seq;
+            const bool ready = ps.order.newest != CamFrameRing::kNone && ps.frames_captured != prev_seq;
             if (ready) {
                 platform::dsb_ld();
-                out_va = ps.ring[ps.ready_buf_idx].as<const uint8_t>();
+                out_va = ps.ring[ps.order.read()].as<const uint8_t>();
                 out_stride = ps.stride_bytes;
                 out_w = ps.active_mode.width;
                 out_h = ps.active_mode.height;
@@ -737,9 +729,9 @@ bool wait_completed_frame(uint32_t port, uint64_t prev_seq, uint64_t deadline_us
             {
                 platform::ScopedIoLock guard(g_cam->lock);
                 (void)poll_frame_locked(*g_cam, port);
-                if (ps.have_completed_frame && ps.frames_captured != prev_seq) {
+                if (ps.order.newest != CamFrameRing::kNone && ps.frames_captured != prev_seq) {
                     platform::dsb_ld();
-                    out_va = ps.ring[ps.ready_buf_idx].as<const uint8_t>();
+                    out_va = ps.ring[ps.order.read()].as<const uint8_t>();
                     out_stride = ps.stride_bytes;
                     out_w = ps.active_mode.width;
                     out_h = ps.active_mode.height;

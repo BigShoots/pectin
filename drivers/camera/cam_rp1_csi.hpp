@@ -40,13 +40,14 @@ bool init() noexcept;
 bool is_sensor_present(uint32_t port) noexcept;
 bool get_port_info(uint32_t port, CamPortStatus &out) noexcept;
 
-/* Start / stop raw CSI-2 ch0 ping-pong DMA capture on a probed port.
+/* Start / stop raw CSI-2 ch0 DMA capture on a probed port.
  * For IMX219: mode_idx 0 = 1640x1232@30, mode_idx 1 = 1280x720@30. OV5647 always uses 1280x720@30. */
 bool start_capture(uint32_t port, uint32_t mode_idx = 0u, bool test_pattern = false) noexcept;
 bool stop_capture(uint32_t port) noexcept;
 
 /* Wait until a new raw CSI-2 frame completes (seq != prev_seq) or deadline_us expires.
- * Driven by the RP1 CSI-2 MSI-X frame-end interrupt when available. */
+ * Driven by the RP1 CSI-2 MSI-X frame-end interrupt when available.
+ * The frame stays untouched until the next call for the same port. */
 bool wait_completed_frame(uint32_t port, uint64_t prev_seq, uint64_t deadline_us,
                           const uint8_t *&out_va, uint32_t &out_stride,
                           uint32_t &out_w, uint32_t &out_h, uint64_t &out_seq) noexcept;

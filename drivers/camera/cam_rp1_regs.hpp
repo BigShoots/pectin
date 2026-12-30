@@ -895,6 +895,35 @@ inline I2cStatus imx219_configure_mode(DwI2cMaster<Bus, DelayUs> &i2c, const Cam
     return st;
 }
 
+/* Three buffers: the sensor fills one, one holds the newest picture and the reader keeps
+ * one. So the sensor never writes into the picture that is being converted. */
+struct CamFrameRing {
+    static constexpr uint32_t kBuffers = 3u;
+    static constexpr uint32_t kNone = kBuffers;
+
+    uint32_t filling = 0u;
+    uint32_t newest = kNone;
+    uint32_t reading = kNone;
+
+    /* A reader may still hold a picture of the previous stream. */
+    void start() noexcept {
+        filling = (reading == 0u) ? 1u : 0u;
+        newest = kNone;
+    }
+    /* The sensor finished a picture. Returns the buffer for the next one. */
+    uint32_t complete() noexcept {
+        newest = filling;
+        filling = 0u;
+        while (filling == newest || filling == reading) ++filling;
+        return filling;
+    }
+    /* Hand the newest picture to the reader, who keeps it until the next call. */
+    uint32_t read() noexcept {
+        reading = newest;
+        return reading;
+    }
+};
+
 /* Auto-probe result for a camera port */
 struct SensorProbeResult {
     SensorId id = SensorId::None;

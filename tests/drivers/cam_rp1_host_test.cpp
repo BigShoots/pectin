@@ -917,6 +917,29 @@ void test_uvc_next_picture() {
 
 }  // namespace
 
+/* The picture in the reader's hands must never be the next one to fill. */
+void test_frame_ring() {
+    CamFrameRing ring{};
+    ring.start();
+    assert(ring.filling == 0u && ring.newest == CamFrameRing::kNone);
+    for (uint32_t frame = 0; frame < 200u; ++frame) {
+        const uint32_t done = ring.filling;
+        const uint32_t next = ring.complete();
+        assert(ring.newest == done && next < CamFrameRing::kBuffers);
+        assert(next != ring.newest && next != ring.reading);
+        /* The reader takes a picture at uneven intervals, sometimes twice in a row. */
+        if (frame % 5u == 0u || frame % 7u == 0u) {
+            assert(ring.read() == done);
+            assert(ring.filling != ring.reading);
+        }
+        if (frame == 100u) {
+            ring.start();
+            assert(ring.filling != ring.reading && ring.newest == CamFrameRing::kNone);
+        }
+    }
+    printf("[PASS] test_frame_ring\n");
+}
+
 int main() {
     test_dw_i2c_framing();
     test_sensor_probe_and_imx219();
@@ -927,6 +950,7 @@ int main() {
     test_uvc_payload_framer();
     test_uvc_isp_debayer_and_ae_awb();
     test_uvc_next_picture();
-    printf("[ALL PASS] RP1 CSI-2 + Option B Virtual UVC host unit tests (9/9) succeeded!\n");
+    test_frame_ring();
+    printf("[ALL PASS] RP1 CSI-2 + Option B Virtual UVC host unit tests (10/10) succeeded!\n");
     return 0;
 }
